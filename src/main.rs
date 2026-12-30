@@ -61,7 +61,7 @@ use wry::{
 // - HTTP/3 QUIC, DNS prefetch/preconnect, BFCache (0ms Back/Forward), Parallel Downloads, 100MB snappy SSD Cache
 // - V8 bytecode caching (--v8-cache-options=code) + compact 256MB V8 heap ceiling + GPU rasterization (2 threads)
 // - Auto-appends --no-proxy-server when Windows has no system proxy/PAC configured (kills cold WPAD stall!)
-const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-background-networking --disable-default-apps --disable-client-side-phishing-detection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=6 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
+const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-background-networking --disable-default-apps --disable-client-side-phishing-detection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
 
 fn browser_args() -> &'static str {
     static ARGS: OnceLock<String> = OnceLock::new();
@@ -699,7 +699,7 @@ struct BrowserState {
 impl BrowserState {
     fn new(profile_id: String, proxy: EventLoopProxy<BrowserEvent>) -> Self {
         // Load independent local stores in parallel across CPU cores (~3x faster Rust init!)
-        let (config, storage, vault, adblocker, extensions) = std::thread::scope(|s| {
+        let (config, storage, vault, adblocker, mut extensions) = std::thread::scope(|s| {
             let t_storage = s.spawn(BrowserStorage::load);
             let t_vault = s.spawn(PasswordVault::load);
             let t_adblock = s.spawn(|| Arc::new(AdBlocker::new()));
@@ -1391,6 +1391,7 @@ impl BrowserState {
             self.close_extension_popup();
             return false;
         };
+        self.modal_open = false;
         self.popup_webview = None;
         self.popup_floating = floating;
         self.popup_anchor = if floating { anchor } else { None };
@@ -1708,7 +1709,7 @@ impl BrowserState {
         }
         if let Some(ref pwv) = self.popup_webview {
             let show_popup = !self.modal_open
-                && !self.is_fullscreen
+                && (!self.is_fullscreen || self.popup_floating)
                 && (self.popup_floating || self.side_width > 0.0);
             if show_popup {
                 resize_webview_sync(pwv, self.popup_rect(window), scale);
@@ -3333,7 +3334,7 @@ fn main() {
                     state.extensions.bind_native_runtime_ids(&list);
 
                     // Force-reload any extension whose unpacked source was healed/migrated on startup
-                    // (e.g. Chrome updated its version folder) so WebView2 drops stale registrations!
+                    // using a brand-new unlocked generation folder (NEVER deleting locked live dirs!).
                     let rebuilt_ids: Vec<String> =
                         std::mem::take(&mut state.extensions.freshly_rebuilt_ids);
                     for eid in &rebuilt_ids {
@@ -3341,7 +3342,7 @@ fn main() {
                             let rt_id = ext.runtime_id.clone();
                             if let Some(dir) = state
                                 .extensions
-                                .force_sync_active_folder_with_bridge(eid, &state.ext_bridge)
+                                .prepare_runtime_folder_with_bridge(eid, &state.ext_bridge, true)
                             {
                                 let p_ready = proxy.clone();
                                 let eid_c = eid.clone();
@@ -3360,7 +3361,7 @@ fn main() {
                     }
 
                     // Auto-heal ANY enabled custom extension that is missing or disabled in Chromium WebView2
-                    // so clicking its toolbar icon NEVER shows ERR_BLOCKED_BY_CLIENT!
+                    // so clicking its toolbar icon NEVER fails or shows ERR_BLOCKED_BY_CLIENT!
                     let need_heal: Vec<(String, String)> = state
                         .extensions
                         .extensions
@@ -3376,15 +3377,10 @@ fn main() {
                         .map(|e| (e.id.clone(), e.runtime_id.clone()))
                         .collect();
                     for (eid, rt_id) in need_heal {
-                        let folder = state.extensions.active_folder_for(&eid);
-                        let ready_folder = if folder.join("manifest.json").exists() {
-                            Some(folder)
-                        } else {
-                            state
-                                .extensions
-                                .force_sync_active_folder_with_bridge(&eid, &state.ext_bridge)
-                        };
-                        if let Some(dir) = ready_folder {
+                        if let Some(dir) = state
+                            .extensions
+                            .prepare_runtime_folder_with_bridge(&eid, &state.ext_bridge, false)
+                        {
                             let p_ready = proxy.clone();
                             let eid_c = eid.clone();
                             native_ext::ensure_native_extension_enabled(
@@ -3397,6 +3393,23 @@ fn main() {
                                 },
                             );
                         }
+                    }
+                    // Also keep WebView2 disabled for extensions the user explicitly disabled in Ferrum
+                    let need_disable: Vec<String> = state
+                        .extensions
+                        .extensions
+                        .iter()
+                        .filter(|e| {
+                            !e.builtin
+                                && !e.enabled
+                                && !e.runtime_id.is_empty()
+                                && state.active_native_runtime_ids.contains(&e.runtime_id)
+                        })
+                        .map(|e| e.runtime_id.clone())
+                        .collect();
+                    for rt_id in need_disable {
+                        state.active_native_runtime_ids.remove(&rt_id);
+                        native_ext::set_native_extension_enabled(&chrome_webview, &rt_id, false);
                     }
                     state.push_state(&chrome_webview);
                 }
@@ -3433,6 +3446,34 @@ fn main() {
                             state.push_state(&chrome_webview);
                         }
                         Err(err) => {
+                            // If first load failed (e.g. stale folder lock), auto-retry ONCE with a brand-new unlocked folder!
+                            if state.popup_heal_attempted.insert(ext_id.clone()) {
+                                let rt_id = state
+                                    .extensions
+                                    .extensions
+                                    .iter()
+                                    .find(|e| e.id == ext_id)
+                                    .map(|e| e.runtime_id.clone())
+                                    .unwrap_or_default();
+                                if let Some(dir) = state
+                                    .extensions
+                                    .prepare_runtime_folder_with_bridge(&ext_id, &state.ext_bridge, true)
+                                {
+                                    let p_ready = proxy.clone();
+                                    let eid_c = ext_id.clone();
+                                    native_ext::reload_native_extension(
+                                        &chrome_webview,
+                                        &rt_id,
+                                        &dir,
+                                        move |r| {
+                                            let _ = p_ready.send_event(
+                                                BrowserEvent::NativeExtensionReady(eid_c, r),
+                                            );
+                                        },
+                                    );
+                                    return;
+                                }
+                            }
                             if state
                                 .pending_popup_open
                                 .as_ref()
@@ -3968,7 +4009,7 @@ fn main() {
                         state.close_extension_popup();
                         if let Some(dir) = state
                             .extensions
-                            .force_sync_active_folder_with_bridge(&ext_id, &state.ext_bridge)
+                            .prepare_runtime_folder_with_bridge(&ext_id, &state.ext_bridge, true)
                         {
                             state.pending_popup_open = Some(PendingPopupOpen {
                                 ext_id: ext_id.clone(),
@@ -4286,7 +4327,33 @@ fn handle_chrome_ipc(
         "trigger_extension_action" => {
             if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                 state.close_extension_popup();
-                // Ensure extension is loaded/enabled in WebView2, then fire chrome.action.onClicked(activeTab)!
+                let ext_meta = state
+                    .extensions
+                    .extensions
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| (e.name.clone(), e.runtime_id.clone(), e.builtin, e.enabled));
+                // Ensure extension is loaded/enabled in WebView2 before dispatching action click!
+                if let Some((ref _name, ref rt_id, false, true)) = ext_meta {
+                    if rt_id.is_empty() || !state.active_native_runtime_ids.contains(rt_id) {
+                        if let Some(dir) = state
+                            .extensions
+                            .prepare_runtime_folder_with_bridge(id, &state.ext_bridge, false)
+                        {
+                            let p_ready = proxy.clone();
+                            let id_c = id.to_string();
+                            native_ext::ensure_native_extension_enabled(
+                                chrome_webview,
+                                rt_id,
+                                &dir,
+                                move |res| {
+                                    let _ = p_ready
+                                        .send_event(BrowserEvent::NativeExtensionReady(id_c, res));
+                                },
+                            );
+                        }
+                    }
+                }
                 let active_bridge_tab = state
                     .tabs
                     .iter()
@@ -4310,7 +4377,16 @@ fn handle_chrome_ipc(
                         fav_icon_url: String::new(),
                     });
                 if let Some(tab) = active_bridge_tab {
+                    let is_internal = tab.url.starts_with("ferrum://");
                     state.ext_bridge.trigger_action_click(id, tab);
+                    if is_internal {
+                        if let Some((name, _, _, _)) = ext_meta {
+                            state.push_toast(
+                                chrome_webview,
+                                &format!("Ouvre un site web pour utiliser « {} »", name),
+                            );
+                        }
+                    }
                 }
                 state.sync_webview_bounds_and_visibility(window, chrome_webview);
                 state.push_state(chrome_webview);
@@ -4356,21 +4432,17 @@ fn handle_chrome_ipc(
                     });
                 if let Some(rt_id) = need_native_ready {
                     state.close_extension_popup();
+                    state.modal_open = false;
                     state.pending_popup_open = Some(PendingPopupOpen {
                         ext_id: id.to_string(),
                         rect,
                         anchor,
                         floating,
                     });
-                    let folder = state.extensions.active_folder_for(id);
-                    let ready_dir = if folder.join("manifest.json").exists() {
-                        state.extensions.apply_bridge_to_all_active(&state.ext_bridge);
-                        Some(folder)
-                    } else {
-                        state
-                            .extensions
-                            .force_sync_active_folder_with_bridge(id, &state.ext_bridge)
-                    };
+                    // Verify FULL integrity (manifest + _locales + scripts) — never reuse a broken folder!
+                    let ready_dir = state
+                        .extensions
+                        .prepare_runtime_folder_with_bridge(id, &state.ext_bridge, false);
                     if let Some(dir) = ready_dir {
                         let p_ready = proxy.clone();
                         let id_c = id.to_string();
@@ -4385,8 +4457,9 @@ fn handle_chrome_ipc(
                         );
                     } else {
                         state.pending_popup_open = None;
-                        state.open_extension_popup_in_panel(
-                            window, proxy, id, rect, anchor, floating,
+                        state.push_toast(
+                            chrome_webview,
+                            "Dossier d'extension introuvable — réimporte l'extension depuis Chrome ou le Chrome Web Store.",
                         );
                     }
                 } else {
@@ -5607,18 +5680,11 @@ fn handle_chrome_ipc(
                                 }
                             }
                         } else if enabled {
-                            // ALWAYS ensure the extension is BOTH patched AND loaded/enabled inside WebView2
-                            // (handles extensions that were disabled at startup and still had a saved runtime_id!)
-                            let folder = state.extensions.active_folder_for(id);
-                            let ready_dir = if folder.join("manifest.json").exists() {
-                                state.extensions.apply_bridge_to_all_active(&state.ext_bridge);
-                                Some(folder)
-                            } else {
-                                state
-                                    .extensions
-                                    .force_sync_active_folder_with_bridge(id, &state.ext_bridge)
-                            };
-                            if let Some(dir) = ready_dir {
+                            // ALWAYS prepare an integrity-verified unlocked folder before enabling in WebView2!
+                            if let Some(dir) = state
+                                .extensions
+                                .prepare_runtime_folder_with_bridge(id, &state.ext_bridge, false)
+                            {
                                 let p_ready = proxy.clone();
                                 let id_c = id.to_string();
                                 native_ext::ensure_native_extension_enabled(

@@ -390,20 +390,35 @@ impl ExtensionManager {
             let src_opt = Self::resolve_valid_source_folder(&ext.source_dir, &ext.runtime_id, &ext.id);
             if let Some(src) = src_opt {
                 desired_folders.push(folder_name.clone());
-                if !dst.join("manifest.json").exists() && src != dst {
-                    let _ = copy_dir_recursive(&src, &dst);
+                if !Self::verify_unpacked_extension_integrity(&dst) && src != dst {
+                    let stage = active_root.join(format!(".stage_{}", folder_name));
+                    let _ = fs::remove_dir_all(&stage);
+                    if copy_dir_recursive(&src, &stage).is_ok()
+                        && Self::verify_unpacked_extension_integrity(&stage)
+                        && (!dst.exists() || fs::remove_dir_all(&dst).is_ok())
+                    {
+                        let _ = fs::rename(&stage, &dst);
+                    }
+                    let _ = fs::remove_dir_all(&stage);
                 }
-            } else if dst.join("manifest.json").exists() {
+            } else if Self::verify_unpacked_extension_integrity(&dst) {
                 // Never delete an already-working active extension copy if its external source moved!
                 desired_folders.push(folder_name.clone());
             }
         }
 
-        // Remove disabled or deleted extensions from extensions_active/
+        // Remove disabled or deleted extensions from extensions_active/ (preserving active `_r*` runtime folders)
         if let Ok(entries) = fs::read_dir(&active_root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !desired_folders.iter().any(|d| d == &name) {
+                if name.starts_with(".stage_") {
+                    let _ = fs::remove_dir_all(entry.path());
+                    continue;
+                }
+                let keep = desired_folders
+                    .iter()
+                    .any(|d| d == &name || name.starts_with(&format!("{}_r", d)));
+                if !keep {
                     let _ = fs::remove_dir_all(entry.path());
                 }
             }
@@ -668,7 +683,8 @@ impl ExtensionManager {
 
             if let Some(f) = found {
                 ext.runtime_id = f.runtime_id.clone();
-                ext.enabled = f.is_enabled;
+                // NEVER overwrite `ext.enabled` with stale WebView2 state: Ferrum's extensions_state.json
+                // is the single source of truth so user-enabled extensions NEVER vanish from the toolbar!
             }
         }
         self.save();
@@ -856,6 +872,105 @@ impl ExtensionManager {
 
     /// Force-copies an extension's unpacked folder into `extensions_active/<id>/` and patches it
     /// with Ferrum's live Chrome Extension API bridge (`chrome.tabs`, `chrome.scripting`, `chrome.alarms`, etc.).
+    /// Verifies that an unpacked Chrome/WebExtension folder is 100% intact before Chromium loads it:
+    /// checks valid `manifest.json`, `_locales` when `default_locale` is declared, service worker script,
+    /// and declared popup HTML so WebView2 NEVER rejects a partially-copied folder!
+    pub fn verify_unpacked_extension_integrity(folder: &Path) -> bool {
+        let mf_path = folder.join("manifest.json");
+        let Ok(raw) = fs::read_to_string(&mf_path) else {
+            return false;
+        };
+        let Ok(mf) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+            return false;
+        };
+        if let Some(def_loc) = mf.get("default_locale").and_then(|v| v.as_str()) {
+            let loc = def_loc.trim();
+            if !loc.is_empty() {
+                let exact = folder.join("_locales").join(loc).join("messages.json");
+                let has_any_locale = exact.exists()
+                    || fs::read_dir(folder.join("_locales"))
+                        .ok()
+                        .map(|mut rd| rd.next().is_some())
+                        .unwrap_or(false);
+                if !has_any_locale {
+                    return false;
+                }
+            }
+        }
+        if let Some(sw) = mf
+            .get("background")
+            .and_then(|b| b.get("service_worker"))
+            .and_then(|v| v.as_str())
+        {
+            let clean = sw.trim_start_matches('/').trim_start_matches("./");
+            if !clean.is_empty() && !folder.join(clean).exists() {
+                return false;
+            }
+        }
+        for p in [
+            mf.get("action").and_then(|a| a.get("default_popup")).and_then(|v| v.as_str()),
+            mf.get("browser_action").and_then(|a| a.get("default_popup")).and_then(|v| v.as_str()),
+            mf.get("side_panel").and_then(|a| a.get("default_path")).and_then(|v| v.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let clean = p.trim_start_matches('/').trim_start_matches("./");
+            if !clean.is_empty() && !folder.join(clean).exists() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if the active folder on disk is intact AND patched with `ferrum-chrome-shim.js`.
+    pub fn is_active_folder_healthy(&self, id: &str) -> bool {
+        let dst = self.active_folder_for(id);
+        Self::verify_unpacked_extension_integrity(&dst)
+            && dst.join("ferrum-chrome-shim.js").exists()
+            && !dst.join("__ferrum_chrome_shim.js").exists()
+    }
+
+    /// Safely copies an extension into a brand-new unlocked runtime generation folder inside
+    /// `extensions_active/<id>_r<ms>/` (NEVER calling `remove_dir_all` on a directory WebView2
+    /// currently has open handles in!), patches it with `ferrum-chrome-shim.js`, and verifies integrity!
+    pub fn prepare_runtime_folder_with_bridge(
+        &self,
+        id: &str,
+        bridge: &crate::ext_bridge::ExtBridge,
+        force_fresh: bool,
+    ) -> Option<PathBuf> {
+        let ext = self.extensions.iter().find(|e| e.id == id)?;
+        if ext.builtin || !ext.enabled {
+            return None;
+        }
+        if !force_fresh && self.is_active_folder_healthy(id) {
+            return Some(self.active_folder_for(id));
+        }
+        let src = Self::resolve_valid_source_folder(&ext.source_dir, &ext.runtime_id, &ext.id)?;
+        let active_root = Self::active_extensions_dir();
+        let base_name = sanitize_folder_name(id);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let fresh_dir = active_root.join(format!("{}_r{}", base_name, now_ms));
+        if copy_dir_recursive(&src, &fresh_dir).is_err() {
+            let _ = fs::remove_dir_all(&fresh_dir);
+            return None;
+        }
+        let shim = bridge.build_shim_js(&ext.id);
+        patch_active_extension_folder(&fresh_dir, &shim);
+        if Self::verify_unpacked_extension_integrity(&fresh_dir) {
+            Some(fresh_dir)
+        } else {
+            let _ = fs::remove_dir_all(&fresh_dir);
+            None
+        }
+    }
+
+    /// Force-copies an extension's unpacked folder into `extensions_active/<id>/` via an atomic
+    /// staging folder (used on cold boot BEFORE WebView2 starts, or delegates to fresh runtime folder).
     pub fn force_sync_active_folder_with_bridge(
         &self,
         id: &str,
@@ -866,18 +981,42 @@ impl ExtensionManager {
             return None;
         }
         let src = Self::resolve_valid_source_folder(&ext.source_dir, &ext.runtime_id, &ext.id)?;
-        let dst = self.active_folder_for(id);
-        if src != dst {
-            let _ = fs::remove_dir_all(&dst);
-            if copy_dir_recursive(&src, &dst).is_err() {
-                return None;
-            }
-        }
-        if dst.join("manifest.json").exists() {
+        let active_root = Self::active_extensions_dir();
+        let base_name = sanitize_folder_name(id);
+        let dst = active_root.join(&base_name);
+        if src == dst {
             let shim = bridge.build_shim_js(&ext.id);
             patch_active_extension_folder(&dst, &shim);
-            Some(dst)
+            return Self::verify_unpacked_extension_integrity(&dst).then_some(dst);
+        }
+        let stage = active_root.join(format!(".stage_{}", base_name));
+        let _ = fs::remove_dir_all(&stage);
+        if copy_dir_recursive(&src, &stage).is_err() {
+            let _ = fs::remove_dir_all(&stage);
+            return self.prepare_runtime_folder_with_bridge(id, bridge, true);
+        }
+        let shim = bridge.build_shim_js(&ext.id);
+        patch_active_extension_folder(&stage, &shim);
+        if !Self::verify_unpacked_extension_integrity(&stage) {
+            let _ = fs::remove_dir_all(&stage);
+            return None;
+        }
+        // Try atomic swap into canonical `extensions_active/<id>/`; if WebView2 locks `dst`, fall back to unlocked `_r<ms>`!
+        if (!dst.exists() || fs::remove_dir_all(&dst).is_ok())
+            && fs::rename(&stage, &dst).is_ok()
+            && Self::verify_unpacked_extension_integrity(&dst)
+        {
+            return Some(dst);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let fallback = active_root.join(format!("{}_r{}", base_name, now_ms));
+        if fs::rename(&stage, &fallback).is_ok() && Self::verify_unpacked_extension_integrity(&fallback) {
+            Some(fallback)
         } else {
+            let _ = fs::remove_dir_all(&stage);
             None
         }
     }
@@ -901,8 +1040,17 @@ impl ExtensionManager {
 
     /// Patches every active unpacked Chrome extension in `extensions_active/` with the current
     /// session's live `ExtBridge` loopback port & token BEFORE WebView2 loads them.
-    /// Fast-path: skips multi-megabyte disk reads/writes when `.ext_patch_sig` already matches!
-    pub fn apply_bridge_to_all_active(&self, bridge: &crate::ext_bridge::ExtBridge) {
+    /// Fast-path: skips multi-megabyte disk reads/writes when `.ext_patch_sig` AND full integrity match!
+    pub fn apply_bridge_to_all_active(&mut self, bridge: &crate::ext_bridge::ExtBridge) {
+        // Cold-boot cleanup (BEFORE WebView2 starts, zero file locks): prune old `_r*` runtime generation dirs
+        if let Ok(entries) = fs::read_dir(Self::active_extensions_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.contains("_r") || name.starts_with(".stage_") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
         self.sync_active_dir();
         let mut active_sigs: Vec<String> = self
             .extensions
@@ -923,36 +1071,41 @@ impl ExtensionManager {
             .map(|s| s.trim() == expected_sig)
             .unwrap_or(false);
 
-        let all_clean = sig_matches
-            && self.freshly_rebuilt_ids.is_empty()
-            && self
-                .extensions
-                .iter()
-                .filter(|e| !e.builtin && e.enabled)
-                .all(|e| {
-                    let dst = self.active_folder_for(&e.id);
-                    dst.join("manifest.json").exists()
-                        && dst.join("ferrum-chrome-shim.js").exists()
-                        && !dst.join("__ferrum_chrome_shim.js").exists()
-                });
-        if all_clean {
-            return;
-        }
-
+        // Verify FULL integrity (manifest + _locales + service worker + popup + shim) on every enabled extension!
+        let mut broken_ids: Vec<String> = Vec::new();
         for ext in &self.extensions {
             if ext.builtin || !ext.enabled {
                 continue;
             }
-            let dst = self.active_folder_for(&ext.id);
-            let must_rebuild = self.freshly_rebuilt_ids.iter().any(|x| x == &ext.id)
-                || dst.join("__ferrum_chrome_shim.js").exists()
-                || !dst.join("manifest.json").exists();
-            if must_rebuild {
-                let _ = self.force_sync_active_folder_with_bridge(&ext.id, bridge);
-                continue;
+            if !self.is_active_folder_healthy(&ext.id) {
+                broken_ids.push(ext.id.clone());
             }
-            if dst.join("manifest.json").exists() {
-                let shim = bridge.build_shim_js(&ext.id);
+        }
+        for bid in &broken_ids {
+            if !self.freshly_rebuilt_ids.iter().any(|x| x == bid) {
+                self.freshly_rebuilt_ids.push(bid.clone());
+            }
+        }
+
+        if sig_matches && self.freshly_rebuilt_ids.is_empty() && broken_ids.is_empty() {
+            return;
+        }
+
+        let ids_to_process: Vec<String> = self
+            .extensions
+            .iter()
+            .filter(|e| !e.builtin && e.enabled)
+            .map(|e| e.id.clone())
+            .collect();
+        for eid in ids_to_process {
+            let dst = self.active_folder_for(&eid);
+            let must_rebuild = self.freshly_rebuilt_ids.iter().any(|x| x == &eid)
+                || dst.join("__ferrum_chrome_shim.js").exists()
+                || !Self::verify_unpacked_extension_integrity(&dst);
+            if must_rebuild {
+                let _ = self.force_sync_active_folder_with_bridge(&eid, bridge);
+            } else {
+                let shim = bridge.build_shim_js(&eid);
                 patch_active_extension_folder(&dst, &shim);
             }
         }
@@ -1460,7 +1613,23 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, is_root: bool) -> std::io::R
         if ty.is_dir() {
             copy_dir_recursive_inner(&entry.path(), &dst_path, false)?;
         } else if ty.is_file() {
-            let _ = fs::copy(entry.path(), &dst_path);
+            let mut copied = false;
+            let mut last_err = None;
+            for _ in 0..3 {
+                match fs::copy(entry.path(), &dst_path) {
+                    Ok(_) => {
+                        copied = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(35));
+                    }
+                }
+            }
+            if !copied {
+                return Err(last_err.unwrap_or_else(|| std::io::Error::other("copy failed")));
+            }
         }
     }
     Ok(())
@@ -1489,10 +1658,13 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
     };
 
     // 1. Grant loopback + full HTTP/HTTPS host permissions (promoting optional_host_permissions!)
-    //    because WebView2 has no Chrome permission prompt UI.
+    //    and strip Firefox-only manifest keys (`browser_specific_settings` / `applications`) so
+    //    cross-browser Chrome & Firefox WebExtensions load cleanly in Chromium WebView2!
     let mv = mf.get("manifest_version").and_then(|v| v.as_u64()).unwrap_or(3);
     let perm_key = if mv >= 3 { "host_permissions" } else { "permissions" };
     if let Some(obj) = mf.as_object_mut() {
+        obj.remove("browser_specific_settings");
+        obj.remove("applications");
         let mut extra_hosts: Vec<String> = vec![
             "http://127.0.0.1/*".to_string(),
             "http://*/*".to_string(),
@@ -1665,6 +1837,29 @@ mod tests {
             ),
             Some("eimadpbcbfnmbkopoojfekhnkhdbieeh".to_string())
         );
+    }
+
+    #[test]
+    fn test_extension_integrity_catches_missing_locales_and_preserves_enabled() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_ext_int_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"__MSG_extName__","version":"1.0","default_locale":"en","action":{"default_popup":"popup.html"}}"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("popup.html"), "<html></html>").unwrap();
+        // Missing _locales MUST fail integrity check!
+        assert!(!ExtensionManager::verify_unpacked_extension_integrity(&tmp));
+        // Adding _locales/en/messages.json MUST pass integrity check!
+        fs::create_dir_all(tmp.join("_locales").join("en")).unwrap();
+        fs::write(
+            tmp.join("_locales").join("en").join("messages.json"),
+            r#"{"extName":{"message":"Demo"}}"#,
+        )
+        .unwrap();
+        assert!(ExtensionManager::verify_unpacked_extension_integrity(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

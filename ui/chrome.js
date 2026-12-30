@@ -1898,12 +1898,13 @@
             ipc('close_extension_popup_panel');
             return;
           }
-          // Close any open side panel so the floating Chrome popup renders cleanly over the webpage!
-          if (activeSidePanel) closeSidePanel();
+          // Measure button position BEFORE closeSidePanel() (which may re-render toolbar and detach btn!)
           const btnRect = btn.getBoundingClientRect();
           const headerH = Math.ceil(document.getElementById('chrome-header').getBoundingClientRect().height);
-          const anchorX = Math.round(btnRect.right);
-          const anchorY = Math.max(headerH + 4, Math.round(btnRect.bottom + 6));
+          const anchorX = Math.round(btnRect.right > 20 ? btnRect.right : window.innerWidth - 96);
+          const anchorY = Math.max(headerH + 4, Math.round((btnRect.bottom > 20 ? btnRect.bottom : headerH) + 6));
+          // Close any open side panel so the floating Chrome popup renders cleanly over the webpage!
+          if (activeSidePanel) closeSidePanel();
           // Clean initial size — the popup auto-sizer immediately adapts to each extension's exact natural size!
           const popW = Math.min(360, Math.max(240, window.innerWidth - 24));
           const popH = Math.min(420, Math.max(220, window.innerHeight - headerH - 18));
