@@ -13,7 +13,16 @@
 ![Security](https://img.shields.io/badge/Password%20Vault-AES--256%20%2B%20DPAPI%20%2B%20PBKDF2-188038?logo=letsencrypt&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-**Ferrum** est un navigateur web moderne, ultra-rapide et léger développé par **Sil-FK** en **Rust** (`tao` + `wry` / Chromium WebView2), avec recherche **100% Google**, **Mode Jeu 0% CPU/GPU en arrière-plan**, **Multi-Profils Google**, **coffre-fort Anti-Piratage AES-256-GCM + DPAPI + PBKDF2-250k**, **bloqueur de publicités intégré**, **traducteur complet instantané** et **extensions Chrome natives**.
+**Ferrum** est un navigateur web moderne, ultra-rapide et léger développé par **Sil-FK** en **Rust** (`tao` + `wry` / Chromium WebView2), avec recherche **100% Google**, **Mode Jeu 0% CPU/GPU en arrière-plan**, **Multi-Profils Google**, **coffre-fort Anti-Piratage AES-256-GCM + DPAPI + PBKDF2-250k**, **bloqueur de publicités intégré**, **traducteur complet instantané**, **extensions Chrome natives** et **mises à jour automatiques en 1 clic**.
+
+---
+
+## ⬇️ Télécharger Ferrum (Windows 10 / 11 x64)
+
+- **Installateur Windows (`.exe` recommandé)** : [Télécharger la dernière version (`Ferrum-Setup`)](https://github.com/Sil-FK/ferrum/releases/latest)
+- **Lien direct `v2.1.0`** : [Ferrum-Setup-v2.1.0-Windows-x64.exe](https://github.com/Sil-FK/ferrum/releases/download/v2.1.0/Ferrum-Setup-v2.1.0-Windows-x64.exe) • [Version Portable `.zip`](https://github.com/Sil-FK/ferrum/releases/download/v2.1.0/Ferrum-v2.1.0-Windows-x64-Portable.zip) • [SHA256SUMS.txt](https://github.com/Sil-FK/ferrum/releases/download/v2.1.0/SHA256SUMS.txt)
+
+> **Mises à jour automatiques intégrées** : Ferrum vérifie automatiquement les nouvelles releases sur `github.com/Sil-FK/ferrum`, affiche une notification en haut du navigateur et installe la mise à jour en **1 clic** (vérifiée par SHA-256) avec redémarrage automatique.
 
 ---
 
@@ -108,11 +117,13 @@ cargo build --release --bin ferrum-browser
 ```
 L'exécutable optimisé est généré dans `target/release/ferrum-browser.exe`.
 
-### 2. Compiler l'installateur graphique `Ferrum-Setup.exe`
+### 2. Compiler l'installateur graphique autonome `Ferrum-Setup.exe`
 ```powershell
-cargo build --release --bin Ferrum-Setup --features installer
+cargo build --release --bin Ferrum-Installer-UI --features installer
+Compress-Archive -Path target\release\Ferrum-Installer-UI.exe,target\release\WebView2Loader.dll -DestinationPath target\release\ferrum-setup-payload.zip -Force
+cargo build --release --bin Ferrum-Setup --features bootstrap
 ```
-L'installateur autonome (embarquant `ferrum-browser.exe`, `WebView2Loader.dll` et l'icône officielle) est généré dans `target/release/Ferrum-Setup.exe`.
+L'installateur autonome (embarquant `ferrum-browser.exe`, `WebView2Loader.dll`, le mode `--silent-update` et l'icône officielle) est généré dans `target/release/Ferrum-Setup.exe`.
 
 ---
 
