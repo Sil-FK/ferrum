@@ -350,12 +350,13 @@ fn run_silent_update(args: &[String]) {
         .unwrap_or_else(default_install_dir);
     let relaunch = args.iter().any(|a| a == "--relaunch");
 
-    // Give the exiting Ferrum instance a brief grace period, then ensure no lock remains
+    // Give the exiting Ferrum instance a brief grace period, then terminate the full process tree
+    // (/T kills lingering child msedgewebview2.exe processes too so Service Worker locks release cleanly!)
     std::thread::sleep(std::time::Duration::from_millis(450));
     let _ = hidden_cmd("taskkill")
-        .args(["/F", "/IM", "ferrum-browser.exe"])
+        .args(["/F", "/T", "/IM", "ferrum-browser.exe"])
         .status();
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    std::thread::sleep(std::time::Duration::from_millis(550));
 
     if fs::create_dir_all(&target_dir).is_ok() {
         let exe_path = target_dir.join("ferrum-browser.exe");

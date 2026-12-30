@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Bump this version whenever `ferrum-chrome-shim.js` changes so Ferrum automatically clears
 /// Chromium's cached MV3 Service Worker `ScriptCache` on startup before WebView2 boots.
-pub const SHIM_VERSION: &str = "v8-autoprobe-full-apis-2026-12";
+pub const SHIM_VERSION: &str = "v9-atomic-sw-reset-2026-12";
 
 /// Live Chrome toolbar badge state (supports text, background color & text color).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1363,10 +1363,11 @@ impl ExtBridge {
   );
 
   // ---------- 8. CLEAN SHADOW PROXY OVERLAY (Zero Proxy invariant violations & 100% webextension-polyfill safe!) ----------
+  // IMPORTANT: Keep native Chromium C++ APIs (like chrome.storage, chrome.cookies, etc.) 100% untouched
+  // whenever WebView2 already provides them natively — only install fallbacks for missing APIs!
   const OVERRIDES = {{
     runtime: runtimeApi,
     tabs: tabsApi,
-    tabGroups: tabGroupsApi,
     scripting: scriptingApi,
     windows: windowsApi,
     action: actionApi,
@@ -1374,7 +1375,6 @@ impl ExtBridge {
     pageAction: actionApi,
     alarms: alarmsApi,
     permissions: permissionsApi,
-    storage: storageApi,
     notifications: notificationsApi,
     contextMenus: contextMenusApi,
     commands: commandsApi,
@@ -1384,22 +1384,24 @@ impl ExtBridge {
     management: managementApi,
     idle: idleApi,
     declarativeNetRequest: declarativeNetRequestApi,
-    declarativeContent: declarativeContentApi,
     sidePanel: sidePanelApi,
     proxy: proxyApi,
-    privacy: privacyApi,
-    bookmarks: bookmarksApi,
-    identity: identityApi,
-    cookies: cookiesApi,
-    tabCapture: tabCaptureApi,
-    desktopCapture: desktopCaptureApi,
-    history: historyApi,
-    downloads: downloadsApi,
-    sessions: sessionsApi,
-    browsingData: browsingDataApi,
-    power: powerApi,
-    fontSettings: fontSettingsApi
+    privacy: privacyApi
   }};
+  if (!rawChrome.storage || !rawChrome.storage.local) OVERRIDES.storage = storageApi;
+  if (!rawChrome.bookmarks) OVERRIDES.bookmarks = bookmarksApi;
+  if (!rawChrome.declarativeContent) OVERRIDES.declarativeContent = declarativeContentApi;
+  if (!rawChrome.identity) OVERRIDES.identity = identityApi;
+  if (!rawChrome.cookies) OVERRIDES.cookies = cookiesApi;
+  if (!rawChrome.tabCapture) OVERRIDES.tabCapture = tabCaptureApi;
+  if (!rawChrome.desktopCapture) OVERRIDES.desktopCapture = desktopCaptureApi;
+  if (!rawChrome.tabGroups) OVERRIDES.tabGroups = tabGroupsApi;
+  if (!rawChrome.history) OVERRIDES.history = historyApi;
+  if (!rawChrome.downloads) OVERRIDES.downloads = downloadsApi;
+  if (!rawChrome.sessions) OVERRIDES.sessions = sessionsApi;
+  if (!rawChrome.browsingData) OVERRIDES.browsingData = browsingDataApi;
+  if (!rawChrome.power) OVERRIDES.power = powerApi;
+  if (!rawChrome.fontSettings) OVERRIDES.fontSettings = fontSettingsApi;
 
   const proxyTarget = {{}};
   const chromeProxy = new Proxy(proxyTarget, {{
@@ -1975,6 +1977,10 @@ mod tests {
         assert!(shim.contains("const proxyTarget = {}"));
         assert!(shim.contains("action_clicked"));
         assert!(shim.contains("action.setDnrBadgeMode"));
+        assert!(shim.contains("probeLiveBase"));
+        assert!(shim.contains("if (!rawChrome.storage || !rawChrome.storage.local) OVERRIDES.storage = storageApi;"));
+        assert!(!shim.contains("{{"));
+        assert!(!shim.contains("}}"));
         assert!(!SHIM_VERSION.is_empty());
 
         // Verify live DNR badge resolution & action click queue

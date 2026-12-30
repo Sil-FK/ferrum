@@ -1021,21 +1021,58 @@ impl ExtensionManager {
         }
     }
 
-    /// Automatically clears stale WebView2 MV3 Service Worker ScriptCache whenever Ferrum's
-    /// extension bridge shim version changes, so extensions NEVER run outdated cached shims.
-    pub fn invalidate_stale_sw_cache_if_needed(profile_dir: &Path) {
+    /// Atomically resets WebView2's MV3 Service Worker storage (`Database` + `ScriptCache` + `CacheStorage`
+    /// TOGETHER — NEVER deleting `ScriptCache` alone, which orphans `Database` entries and triggers
+    /// `DidStartWorkerFail` across every MV3 extension!) whenever `SHIM_VERSION` changes.
+    /// Returns `true` if the Service Worker store was reset so callers can force clean re-registration.
+    pub fn invalidate_stale_sw_cache_if_needed(profile_dir: &Path) -> bool {
+        let default_dir = profile_dir.join("EBWebView").join("Default");
+        // Clean up any leftover renamed reset folders from previous boots
+        if let Ok(entries) = fs::read_dir(&default_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("Service Worker._reset_") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
         let ver_path = crate::config::data_dir().join(".ext_shim_ver");
         let cur = fs::read_to_string(&ver_path).unwrap_or_default();
         if cur.trim() == crate::ext_bridge::SHIM_VERSION {
-            return;
+            return false;
         }
-        let sw_dir = profile_dir
-            .join("EBWebView")
-            .join("Default")
-            .join("Service Worker");
-        let _ = fs::remove_dir_all(sw_dir.join("ScriptCache"));
-        let _ = fs::remove_dir_all(sw_dir.join("CacheStorage"));
-        let _ = fs::write(&ver_path, crate::ext_bridge::SHIM_VERSION);
+
+        let sw_dir = default_dir.join("Service Worker");
+        if !sw_dir.exists() {
+            let _ = fs::write(&ver_path, crate::ext_bridge::SHIM_VERSION);
+            return true;
+        }
+
+        // Atomic rename first: on Windows NTFS, renaming the parent `Service Worker` folder either
+        // moves Database + ScriptCache + CacheStorage ALL together or fails cleanly with zero damage!
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let trash_dir = default_dir.join(format!("Service Worker._reset_{}", now_ms));
+        let mut renamed = false;
+        for attempt in 0..8 {
+            if fs::rename(&sw_dir, &trash_dir).is_ok() {
+                renamed = true;
+                break;
+            }
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        if renamed {
+            let _ = fs::remove_dir_all(&trash_dir);
+            let _ = fs::write(&ver_path, crate::ext_bridge::SHIM_VERSION);
+            return true;
+        }
+        // Still locked by another live process — do NOT partially delete ScriptCache and do NOT advance .ext_shim_ver!
+        false
     }
 
     /// Patches every active unpacked Chrome extension in `extensions_active/` with the current

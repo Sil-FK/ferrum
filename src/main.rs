@@ -726,7 +726,17 @@ impl BrowserState {
         let download_dir_shared = Arc::new(RwLock::new(PathBuf::from(&config.download_dir)));
 
         let webview_profile = ProfileStore::webview_dir_for(&active_profile_id);
-        ExtensionManager::invalidate_stale_sw_cache_if_needed(&webview_profile);
+        let sw_reset = ExtensionManager::invalidate_stale_sw_cache_if_needed(&webview_profile);
+        if sw_reset {
+            for ext in &extensions.extensions {
+                if !ext.builtin
+                    && ext.enabled
+                    && !extensions.freshly_rebuilt_ids.iter().any(|x| x == &ext.id)
+                {
+                    extensions.freshly_rebuilt_ids.push(ext.id.clone());
+                }
+            }
+        }
         let web_context = WebContext::new(Some(webview_profile));
 
         let init_top_offset = if config.show_bookmarks_bar { 115.0 } else { 85.0 };
