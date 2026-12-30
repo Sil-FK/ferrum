@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Bump this version whenever `ferrum-chrome-shim.js` changes so Ferrum automatically clears
 /// Chromium's cached MV3 Service Worker `ScriptCache` on startup before WebView2 boots.
-pub const SHIM_VERSION: &str = "v7-longpoll-zero-cpu-2026-12";
+pub const SHIM_VERSION: &str = "v8-autoprobe-full-apis-2026-12";
 
 /// Live Chrome toolbar badge state (supports text, background color & text color).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -366,19 +366,59 @@ impl ExtBridge {
   if (G.__FERRUM_EXT_BRIDGE_READY__) return;
   G.__FERRUM_EXT_BRIDGE_READY__ = true;
 
-  const BASE = {base};
+  let activeBase = {base};
   const TOKEN = {token};
   const FERRUM_EXT_ID = {ext_id};
+  let probePromise = null;
 
-  function rpc(method, params) {{
-    return fetch(BASE + '/rpc', {{
+  async function probeLiveBase() {{
+    if (probePromise) return probePromise;
+    probePromise = (async () => {{
+      const candidates = [activeBase];
+      for (let p = 47891; p <= 47900; p++) {{
+        const u = 'http://127.0.0.1:' + p;
+        if (!candidates.includes(u)) candidates.push(u);
+      }}
+      for (const u of candidates) {{
+        try {{
+          const r = await fetch(u + '/rpc', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'X-Ferrum-Token': TOKEN }},
+            body: JSON.stringify({{ token: TOKEN, ext_id: FERRUM_EXT_ID, method: 'events.head', params: {{}} }})
+          }});
+          if (r && r.ok) {{
+            activeBase = u;
+            return u;
+          }}
+        }} catch(_) {{}}
+      }}
+      return activeBase;
+    }})().finally(() => {{ probePromise = null; }});
+    return probePromise;
+  }}
+
+  async function rpc(method, params) {{
+    const body = JSON.stringify({{ token: TOKEN, ext_id: FERRUM_EXT_ID, method, params: params || {{}} }});
+    const opts = {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json', 'X-Ferrum-Token': TOKEN }},
-      body: JSON.stringify({{ token: TOKEN, ext_id: FERRUM_EXT_ID, method, params: params || {{}} }})
-    }})
-      .then(r => r.json())
-      .then(d => (d && Object.prototype.hasOwnProperty.call(d, 'result')) ? d.result : d)
-      .catch(() => null);
+      body
+    }};
+    try {{
+      const r = await fetch(activeBase + '/rpc', opts);
+      const d = await r.json();
+      return (d && Object.prototype.hasOwnProperty.call(d, 'result')) ? d.result : d;
+    }} catch(_) {{
+      try {{
+        const live = await probeLiveBase();
+        if (live) {{
+          const r2 = await fetch(live + '/rpc', opts);
+          const d2 = await r2.json();
+          return (d2 && Object.prototype.hasOwnProperty.call(d2, 'result')) ? d2.result : d2;
+        }}
+      }} catch(_) {{}}
+      return null;
+    }}
   }}
 
   function wrapAsync(promise, cb) {{
@@ -508,6 +548,8 @@ impl ExtBridge {
     detectLanguage(_tabId, cb) {{ if (typeof _tabId === 'function') cb = _tabId; return wrapAsync(Promise.resolve('fr'), cb); }},
     getZoom(_tabId, cb) {{ if (typeof _tabId === 'function') cb = _tabId; return wrapAsync(Promise.resolve(1), cb); }},
     setZoom(_tabId, _factor, cb) {{ if (typeof _factor === 'function') cb = _factor; return wrapAsync(Promise.resolve(), cb); }},
+    group(_opts, cb) {{ if (typeof _opts === 'function') cb = _opts; return wrapAsync(Promise.resolve(1), cb); }},
+    ungroup(_tabIds, cb) {{ if (typeof _tabIds === 'function') cb = _tabIds; return wrapAsync(Promise.resolve(), cb); }},
     onUpdated,
     onRemoved,
     onActivated,
@@ -1020,11 +1062,31 @@ impl ExtBridge {
     open(_o, cb) {{ if (typeof _o === 'function') cb = _o; return wrapAsync(Promise.resolve(), cb); }}
   }});
   function makeSettingStub(defaultVal) {{
+    let currentVal = defaultVal;
+    let levelOfControl = 'controllable_by_this_extension';
+    const onChange = makeEvent();
     return {{
-      get(_d, cb) {{ if (typeof _d === 'function') cb = _d; return wrapAsync(Promise.resolve({{ value: defaultVal, levelOfControl: 'controllable_by_this_extension' }}), cb); }},
-      set(_d, cb) {{ if (typeof _d === 'function') cb = _d; return wrapAsync(Promise.resolve(), cb); }},
-      clear(_d, cb) {{ if (typeof _d === 'function') cb = _d; return wrapAsync(Promise.resolve(), cb); }},
-      onChange: makeEvent()
+      get(_d, cb) {{
+        if (typeof _d === 'function') cb = _d;
+        return wrapAsync(Promise.resolve({{ value: currentVal, levelOfControl }}), cb);
+      }},
+      set(details, cb) {{
+        if (typeof details === 'function') {{ cb = details; details = {{}}; }}
+        if (details && Object.prototype.hasOwnProperty.call(details, 'value')) {{
+          currentVal = details.value;
+          levelOfControl = 'controlled_by_this_extension';
+          onChange._emit({{ value: currentVal, levelOfControl }});
+        }}
+        return wrapAsync(Promise.resolve(), cb);
+      }},
+      clear(_d, cb) {{
+        if (typeof _d === 'function') cb = _d;
+        currentVal = defaultVal;
+        levelOfControl = 'controllable_by_this_extension';
+        onChange._emit({{ value: currentVal, levelOfControl }});
+        return wrapAsync(Promise.resolve(), cb);
+      }},
+      onChange
     }};
   }}
   const proxyApi = mergeNative(rawChrome.proxy, {{
@@ -1047,6 +1109,209 @@ impl ExtBridge {
       referrersEnabled: makeSettingStub(true),
       doNotTrackEnabled: makeSettingStub(false)
     }}
+  }});
+
+  function makeStorageAreaStub(areaName, onChangedEvt) {{
+    const store = new Map();
+    return {{
+      QUOTA_BYTES: 10485760,
+      get(keys, cb) {{
+        if (typeof keys === 'function') {{ cb = keys; keys = null; }}
+        const out = {{}};
+        if (keys == null) {{
+          store.forEach((v, k) => {{ out[k] = v; }});
+        }} else if (typeof keys === 'string') {{
+          if (store.has(keys)) out[keys] = store.get(keys);
+        }} else if (Array.isArray(keys)) {{
+          for (const k of keys) {{ if (store.has(k)) out[k] = store.get(k); }}
+        }} else if (typeof keys === 'object') {{
+          for (const [k, defVal] of Object.entries(keys)) {{
+            out[k] = store.has(k) ? store.get(k) : defVal;
+          }}
+        }}
+        return wrapAsync(Promise.resolve(out), cb);
+      }},
+      set(items, cb) {{
+        const changes = {{}};
+        if (items && typeof items === 'object') {{
+          for (const [k, v] of Object.entries(items)) {{
+            const oldValue = store.has(k) ? store.get(k) : undefined;
+            store.set(k, v);
+            changes[k] = {{ oldValue, newValue: v }};
+          }}
+        }}
+        if (Object.keys(changes).length) onChangedEvt._emit(changes, areaName);
+        return wrapAsync(Promise.resolve(), cb);
+      }},
+      remove(keys, cb) {{
+        const list = Array.isArray(keys) ? keys : [keys];
+        const changes = {{}};
+        for (const k of list) {{
+          if (store.has(k)) {{
+            changes[k] = {{ oldValue: store.get(k) }};
+            store.delete(k);
+          }}
+        }}
+        if (Object.keys(changes).length) onChangedEvt._emit(changes, areaName);
+        return wrapAsync(Promise.resolve(), cb);
+      }},
+      clear(cb) {{
+        store.clear();
+        return wrapAsync(Promise.resolve(), cb);
+      }},
+      getBytesInUse(_keys, cb) {{
+        if (typeof _keys === 'function') cb = _keys;
+        return wrapAsync(Promise.resolve(0), cb);
+      }},
+      setAccessLevel(_opts, cb) {{
+        if (typeof _opts === 'function') cb = _opts;
+        return wrapAsync(Promise.resolve(), cb);
+      }}
+    }};
+  }}
+  const storageOnChanged = makeEvent();
+  const rawStorage = rawChrome.storage || {{}};
+  const storageApi = mergeNative(rawStorage, {{
+    local: mergeNative(rawStorage.local, makeStorageAreaStub('local', storageOnChanged)),
+    sync: mergeNative(rawStorage.sync, makeStorageAreaStub('sync', storageOnChanged)),
+    session: mergeNative(rawStorage.session, makeStorageAreaStub('session', storageOnChanged)),
+    managed: mergeNative(rawStorage.managed, makeStorageAreaStub('managed', storageOnChanged)),
+    onChanged: rawStorage.onChanged || storageOnChanged
+  }});
+
+  const rootBookmarks = [{{
+    id: '0',
+    title: '',
+    children: [
+      {{ id: '1', parentId: '0', index: 0, title: 'Barre de favoris', children: [] }},
+      {{ id: '2', parentId: '0', index: 1, title: 'Autres favoris', children: [] }}
+    ]
+  }}];
+  const bookmarksApi = mergeNative(rawChrome.bookmarks, {{
+    get(_ids, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getChildren(_id, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getRecent(_n, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getTree(cb) {{ return wrapAsync(Promise.resolve(rootBookmarks), cb); }},
+    getSubTree(_id, cb) {{ return wrapAsync(Promise.resolve(rootBookmarks), cb); }},
+    search(_q, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    create(bm, cb) {{ return wrapAsync(Promise.resolve({{ id: String(Date.now()), parentId: (bm && bm.parentId) || '1', title: (bm && bm.title) || '', url: bm && bm.url }}), cb); }},
+    move(id, _dest, cb) {{ return wrapAsync(Promise.resolve({{ id: String(id), title: '' }}), cb); }},
+    update(id, changes, cb) {{ return wrapAsync(Promise.resolve({{ id: String(id), ...(changes || {{}}) }}), cb); }},
+    remove(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    removeTree(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    onCreated: makeEvent(),
+    onRemoved: makeEvent(),
+    onChanged: makeEvent(),
+    onMoved: makeEvent(),
+    onChildrenReordered: makeEvent(),
+    onImportBegan: makeEvent(),
+    onImportEnded: makeEvent()
+  }});
+
+  const dcRules = [];
+  const declarativeContentApi = mergeNative(rawChrome.declarativeContent, {{
+    PageStateMatcher: function PageStateMatcher(opts) {{ Object.assign(this, opts || {{}}); }},
+    ShowAction: function ShowAction() {{}},
+    ShowPageAction: function ShowPageAction() {{}},
+    SetIcon: function SetIcon(opts) {{ Object.assign(this, opts || {{}}); }},
+    RequestContentScript: function RequestContentScript(opts) {{ Object.assign(this, opts || {{}}); }},
+    onPageChanged: {{
+      addRules(rules, cb) {{ if (Array.isArray(rules)) dcRules.push(...rules); return wrapAsync(Promise.resolve(rules || []), cb); }},
+      removeRules(_ids, cb) {{ if (typeof _ids === 'function') cb = _ids; dcRules.length = 0; return wrapAsync(Promise.resolve(), cb); }},
+      getRules(_ids, cb) {{ if (typeof _ids === 'function') cb = _ids; return wrapAsync(Promise.resolve([...dcRules]), cb); }}
+    }}
+  }});
+
+  const identityApi = mergeNative(rawChrome.identity, {{
+    getAuthToken(_details, cb) {{ if (typeof _details === 'function') cb = _details; return wrapAsync(Promise.resolve(undefined), cb); }},
+    getProfileUserInfo(_details, cb) {{ if (typeof _details === 'function') cb = _details; return wrapAsync(Promise.resolve({{ email: '', id: '' }}), cb); }},
+    removeCachedAuthToken(_details, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    clearAllCachedAuthTokens(cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    launchWebAuthFlow(_details, cb) {{ return wrapAsync(Promise.resolve(''), cb); }},
+    getRedirectURL(path) {{
+      const eid = (rawChrome.runtime && rawChrome.runtime.id) || FERRUM_EXT_ID;
+      return 'https://' + eid + '.chromiumapp.org/' + String(path || '').replace(/^\/+/, '');
+    }},
+    onSignInChanged: makeEvent()
+  }});
+
+  const cookiesApi = mergeNative(rawChrome.cookies, {{
+    get(_details, cb) {{ return wrapAsync(Promise.resolve(null), cb); }},
+    getAll(_details, cb) {{ if (typeof _details === 'function') cb = _details; return wrapAsync(Promise.resolve([]), cb); }},
+    set(_details, cb) {{ return wrapAsync(Promise.resolve(null), cb); }},
+    remove(_details, cb) {{ return wrapAsync(Promise.resolve(null), cb); }},
+    getAllCookieStores(cb) {{ return wrapAsync(Promise.resolve([{{ id: '0', tabIds: [] }}]), cb); }},
+    onChanged: makeEvent()
+  }});
+
+  const tabCaptureApi = mergeNative(rawChrome.tabCapture, {{
+    capture(_opts, cb) {{ return wrapAsync(Promise.resolve(null), cb); }},
+    getCapturedTabs(cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getMediaStreamId(_opts, cb) {{ if (typeof _opts === 'function') cb = _opts; return wrapAsync(Promise.resolve(''), cb); }},
+    onStatusChanged: makeEvent()
+  }});
+
+  const desktopCaptureApi = mergeNative(rawChrome.desktopCapture, {{
+    chooseDesktopMedia(_sources, _tab, cb) {{ if (typeof _tab === 'function') cb = _tab; if (typeof cb === 'function') setTimeout(() => cb(''), 0); return 1; }},
+    cancelChooseDesktopMedia(_id) {{}}
+  }});
+
+  const tabGroupsApi = mergeNative(rawChrome.tabGroups, {{
+    TAB_GROUP_ID_NONE: -1,
+    get(id, cb) {{ return wrapAsync(Promise.resolve({{ id, collapsed: false, color: 'grey', title: '', windowId: 1 }}), cb); }},
+    query(_q, cb) {{ if (typeof _q === 'function') cb = _q; return wrapAsync(Promise.resolve([]), cb); }},
+    update(id, props, cb) {{ return wrapAsync(Promise.resolve({{ id, ...(props || {{}}) }}), cb); }},
+    move(id, _props, cb) {{ return wrapAsync(Promise.resolve({{ id }}), cb); }},
+    onCreated: makeEvent(),
+    onUpdated: makeEvent(),
+    onRemoved: makeEvent(),
+    onMoved: makeEvent()
+  }});
+
+  const historyApi = mergeNative(rawChrome.history, {{
+    search(_q, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getVisits(_d, cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    addUrl(_d, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    deleteUrl(_d, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    deleteAll(cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    onVisited: makeEvent(),
+    onVisitRemoved: makeEvent()
+  }});
+
+  const downloadsApi = mergeNative(rawChrome.downloads, {{
+    download(_opts, cb) {{ return wrapAsync(Promise.resolve(0), cb); }},
+    search(_q, cb) {{ if (typeof _q === 'function') cb = _q; return wrapAsync(Promise.resolve([]), cb); }},
+    pause(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    resume(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    cancel(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    onCreated: makeEvent(),
+    onChanged: makeEvent(),
+    onErased: makeEvent()
+  }});
+
+  const sessionsApi = mergeNative(rawChrome.sessions, {{
+    MAX_SESSION_RESULTS: 25,
+    getRecentlyClosed(_f, cb) {{ if (typeof _f === 'function') cb = _f; return wrapAsync(Promise.resolve([]), cb); }},
+    getDevices(_f, cb) {{ if (typeof _f === 'function') cb = _f; return wrapAsync(Promise.resolve([]), cb); }},
+    restore(_id, cb) {{ if (typeof _id === 'function') cb = _id; return wrapAsync(Promise.resolve(null), cb); }},
+    onChanged: makeEvent()
+  }});
+
+  const browsingDataApi = mergeNative(rawChrome.browsingData, {{
+    settings(cb) {{ return wrapAsync(Promise.resolve({{ options: {{}}, dataToRemove: {{}}, dataRemovalPermitted: {{}} }}), cb); }},
+    remove(_o, _d, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    removeCache(_o, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    removeCookies(_o, cb) {{ return wrapAsync(Promise.resolve(), cb); }}
+  }});
+
+  const powerApi = mergeNative(rawChrome.power, {{
+    requestKeepAwake(_level) {{}},
+    releaseKeepAwake() {{}}
+  }});
+
+  const fontSettingsApi = mergeNative(rawChrome.fontSettings, {{
+    getFontList(cb) {{ return wrapAsync(Promise.resolve([]), cb); }},
+    getFont(_d, cb) {{ return wrapAsync(Promise.resolve({{ fontId: '' }}), cb); }}
   }});
 
   // Spy on native runtime.onConnect / onMessage sender.tab.id so action.onClicked & badges
@@ -1078,13 +1343,30 @@ impl ExtBridge {
         return wrapAsync(Promise.resolve(), cb);
       }}
     }},
-    {{}}
+    {{
+      connectNative(appName) {{
+        const onDisconnect = makeEvent();
+        const port = {{
+          name: String(appName || ''),
+          onMessage: makeEvent(),
+          onDisconnect,
+          postMessage() {{}},
+          disconnect() {{}}
+        }};
+        setTimeout(() => onDisconnect._emit(port), 25);
+        return port;
+      }},
+      sendNativeMessage(_appName, _msg, cb) {{
+        return wrapAsync(Promise.resolve(undefined), cb);
+      }}
+    }}
   );
 
   // ---------- 8. CLEAN SHADOW PROXY OVERLAY (Zero Proxy invariant violations & 100% webextension-polyfill safe!) ----------
   const OVERRIDES = {{
     runtime: runtimeApi,
     tabs: tabsApi,
+    tabGroups: tabGroupsApi,
     scripting: scriptingApi,
     windows: windowsApi,
     action: actionApi,
@@ -1092,6 +1374,7 @@ impl ExtBridge {
     pageAction: actionApi,
     alarms: alarmsApi,
     permissions: permissionsApi,
+    storage: storageApi,
     notifications: notificationsApi,
     contextMenus: contextMenusApi,
     commands: commandsApi,
@@ -1101,9 +1384,21 @@ impl ExtBridge {
     management: managementApi,
     idle: idleApi,
     declarativeNetRequest: declarativeNetRequestApi,
+    declarativeContent: declarativeContentApi,
     sidePanel: sidePanelApi,
     proxy: proxyApi,
-    privacy: privacyApi
+    privacy: privacyApi,
+    bookmarks: bookmarksApi,
+    identity: identityApi,
+    cookies: cookiesApi,
+    tabCapture: tabCaptureApi,
+    desktopCapture: desktopCaptureApi,
+    history: historyApi,
+    downloads: downloadsApi,
+    sessions: sessionsApi,
+    browsingData: browsingDataApi,
+    power: powerApi,
+    fontSettings: fontSettingsApi
   }};
 
   const proxyTarget = {{}};

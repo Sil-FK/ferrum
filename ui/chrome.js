@@ -533,7 +533,7 @@
     active_profile_id: 'default',
     active_profile: null,
     update: {
-      current_version: '2.1.4',
+      current_version: '2.1.5',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -3518,7 +3518,7 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
-    const curVer = (state.update && state.update.current_version) || '2.1.4';
+    const curVer = (state.update && state.update.current_version) || '2.1.5';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">

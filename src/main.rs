@@ -18,8 +18,8 @@ use adblock::AdBlocker;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use config::{
-    detect_windows_language, is_windows_proxy_disabled, local_data_dir,
-    sync_windows_startup_boost_registry, BrowserConfig, ProfileStore,
+    detect_windows_language, local_data_dir, sync_windows_startup_boost_registry, BrowserConfig,
+    ProfileStore,
 };
 use ext_bridge::{BridgeTab, ExtBridge, ExtBridgeCmd};
 use extensions::ExtensionManager;
@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
@@ -56,22 +56,16 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
-// Ultra-fast & ultra-lean Chromium flags (Microsoft WebView2 cold-start best practices):
+// Ultra-fast & ultra-lean Chromium flags (Microsoft WebView2 cold-start + 100% Chrome Extension compatibility):
 // - --no-first-run --no-default-browser-check + strips ALL Edge telemetry/shopping/tracking/workspaces bloat
 // - HTTP/3 QUIC, DNS prefetch/preconnect, BFCache (0ms Back/Forward), Parallel Downloads, 100MB snappy SSD Cache
 // - V8 bytecode caching (--v8-cache-options=code) + compact 256MB V8 heap ceiling + GPU rasterization (2 threads)
-// - Auto-appends --no-proxy-server when Windows has no system proxy/PAC configured (kills cold WPAD stall!)
-const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-background-networking --disable-default-apps --disable-client-side-phishing-detection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
+// - Intentionally omits --no-proxy-server & --disable-background-networking so VPN extensions (chrome.proxy.settings)
+//   and MV3 Service Worker fetch() calls work 100% identically to Google Chrome!
+const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-default-apps --disable-client-side-phishing-detection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
 
 fn browser_args() -> &'static str {
-    static ARGS: OnceLock<String> = OnceLock::new();
-    ARGS.get_or_init(|| {
-        if is_windows_proxy_disabled() {
-            format!("{} --no-proxy-server", BASE_BROWSER_ARGS)
-        } else {
-            BASE_BROWSER_ARGS.to_string()
-        }
-    })
+    BASE_BROWSER_ARGS
 }
 
 /// Cleans non-essential WebView2 crashpad/telemetry/diagnostic logs lazily in background

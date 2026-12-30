@@ -1042,6 +1042,27 @@ impl ExtensionManager {
     /// session's live `ExtBridge` loopback port & token BEFORE WebView2 loads them.
     /// Fast-path: skips multi-megabyte disk reads/writes when `.ext_patch_sig` AND full integrity match!
     pub fn apply_bridge_to_all_active(&mut self, bridge: &crate::ext_bridge::ExtBridge) {
+        let sig_file = crate::config::data_dir().join(".ext_patch_sig");
+        // If a secondary Ferrum window/process starts while the primary instance already holds
+        // port 47891 and owns the live WebView2 profile, NEVER clobber extensions_active/ or
+        // overwrite ferrum-chrome-shim.js with the secondary port (which dies when window #2 closes!).
+        if bridge.port != 47891 {
+            let primary_sig_ok = fs::read_to_string(&sig_file)
+                .map(|s| {
+                    let t = s.trim();
+                    t.starts_with("47891:") && t.contains(crate::ext_bridge::SHIM_VERSION)
+                })
+                .unwrap_or(false);
+            let all_healthy = self
+                .extensions
+                .iter()
+                .filter(|e| !e.builtin && e.enabled)
+                .all(|e| self.is_active_folder_healthy(&e.id));
+            if primary_sig_ok && all_healthy {
+                return;
+            }
+        }
+
         // Cold-boot cleanup (BEFORE WebView2 starts, zero file locks): prune old `_r*` runtime generation dirs
         if let Ok(entries) = fs::read_dir(Self::active_extensions_dir()) {
             for entry in entries.flatten() {
@@ -1066,7 +1087,6 @@ impl ExtensionManager {
             crate::ext_bridge::SHIM_VERSION,
             active_sigs.join(",")
         );
-        let sig_file = crate::config::data_dir().join(".ext_patch_sig");
         let sig_matches = fs::read_to_string(&sig_file)
             .map(|s| s.trim() == expected_sig)
             .unwrap_or(false);

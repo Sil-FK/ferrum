@@ -49,6 +49,7 @@ pub fn detect_windows_language() -> String {
 /// Returns true when Windows has NO system HTTP proxy / PAC auto-config enabled,
 /// allowing Chromium to pass `--no-proxy-server` and skip slow WPAD cold-start discovery!
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn is_windows_proxy_disabled() -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -122,6 +123,7 @@ pub fn is_windows_proxy_disabled() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn is_windows_proxy_disabled() -> bool {
     false
 }
