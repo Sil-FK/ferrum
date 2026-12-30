@@ -533,7 +533,7 @@
     active_profile_id: 'default',
     active_profile: null,
     update: {
-      current_version: '2.1.0',
+      current_version: '2.1.4',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -3518,11 +3518,12 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
+    const curVer = (state.update && state.update.current_version) || '2.1.4';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">
           <h1>${ic('settings', 'ic ic-lg')} ${esc(t('settings'))}</h1>
-          <span class="pill-tag pill-blue">Ferrum v2.1 • par Sil-FK</span>
+          <span class="pill-tag pill-blue">Ferrum v${esc(curVer)} • par Sil-FK</span>
         </div>
 
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:18px;">

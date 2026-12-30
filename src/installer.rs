@@ -318,7 +318,11 @@ fn perform_install(
         }
     }
 
-    send(100, "Installation terminée !", "Ferrum v2.1 (par Sil-FK) prêt à être lancé");
+    send(
+        100,
+        "Installation terminée !",
+        &format!("Ferrum v{} (par Sil-FK) prêt à être lancé", env!("CARGO_PKG_VERSION")),
+    );
     std::thread::sleep(std::time::Duration::from_millis(450));
     let _ = proxy.send_event(InstEvent::Done(install_dir.to_string_lossy().to_string()));
 }
@@ -443,7 +447,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let mut wb = WindowBuilder::new()
-        .with_title("Installation — Ferrum v2.1 (par Sil-FK)")
+        .with_title(format!("Installation — Ferrum v{} (par Sil-FK)", env!("CARGO_PKG_VERSION")))
         .with_decorations(true)
         .with_resizable(true)
         .with_inner_size(LogicalSize::new(820.0, 610.0))

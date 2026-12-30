@@ -2383,6 +2383,7 @@ impl BrowserState {
             "profiles": self.profiles.profiles,
             "active_profile_id": self.active_profile_id,
             "active_profile": self.profiles.get(&self.active_profile_id),
+            "update": self.update_state,
         });
         serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string())
     }
