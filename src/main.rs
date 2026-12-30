@@ -1365,16 +1365,16 @@ impl BrowserState {
         let x = (anchor_right - w).clamp(12.0, (inner.width - w - 12.0).max(12.0));
         let y = anchor_top.clamp(40.0, (inner.height - h - 8.0).max(40.0));
         if let Some((px, py, pw, ph)) = self.popup_rect_override {
-            if (px - x).abs() < 1.5
-                && (py - y).abs() < 1.5
-                && (pw - w).abs() < 1.5
-                && (ph - h).abs() < 1.5
+            if (px - x).abs() < 4.0
+                && (py - y).abs() < 4.0
+                && (pw - w).abs() < 4.0
+                && (ph - h).abs() < 4.0
             {
                 return;
             }
         }
         self.popup_rect_override = Some((x, y, w, h));
-        let _ = pwv.set_bounds(self.popup_rect(window));
+        resize_webview_sync(pwv, self.popup_rect(window), scale);
         bring_webview_to_top(pwv, true);
     }
 
@@ -1415,7 +1415,9 @@ impl BrowserState {
     (document.head || document.documentElement).appendChild(st);
   };
 
-  let lastW = 0, lastH = 0, rafId = 0, resizes = 0;
+  let lastW = 0, lastH = 0, rafId = 0, debounceTimer = 0, resizes = 0;
+  let ignoreUntil = 0, locked = false;
+  const recentSizes = new Map();
 
   function visibleChildrenMetrics(container) {
     let maxRight = 0, maxBottom = 0, count = 0;
@@ -1446,7 +1448,10 @@ impl BrowserState {
 
   function measureAndSync() {
     rafId = 0;
-    if (resizes > 80) return;
+    if (locked || resizes >= 12) return;
+    const now = performance.now();
+    if (resizes > 0 && now < ignoreUntil) return;
+
     const docEl = document.documentElement;
     const body = document.body;
     if (!docEl || !body) return;
@@ -1474,10 +1479,10 @@ impl BrowserState {
           if (inner.count > 0) {
             const epR = parseFloat(cs.paddingRight) || 0;
             const epB = parseFloat(cs.paddingBottom) || 0;
-            if (Math.abs(r.width - window.innerWidth) <= 3 && inner.maxRight + epR >= 160 && inner.maxRight + epR < r.width - 4) {
+            if (Math.abs(r.width - window.innerWidth) <= 4 && inner.maxRight + epR >= 160 && inner.maxRight + epR < r.width - 8) {
               m.maxRight = inner.maxRight + epR;
             }
-            if (Math.abs(r.height - window.innerHeight) <= 3 && inner.maxBottom + epB >= 80 && inner.maxBottom + epB < r.height - 4) {
+            if (Math.abs(r.height - window.innerHeight) <= 4 && inner.maxBottom + epB >= 80 && inner.maxBottom + epB < r.height - 8) {
               m.maxBottom = inner.maxBottom + epB;
             }
           }
@@ -1494,81 +1499,104 @@ impl BrowserState {
     const overflowH = Math.max(docEl.scrollHeight || 0, body.scrollHeight || 0);
 
     let natW;
-    if (overflowW > window.innerWidth + 1) {
+    if (overflowW > window.innerWidth + 2) {
       natW = overflowW;
-    } else if (bodyRect.width >= 150 && bodyRect.width < window.innerWidth - 2) {
+    } else if (bodyRect.width >= 150 && bodyRect.width < window.innerWidth - 6) {
       natW = Math.max(bodyRect.width, childrenW);
-    } else if (childrenW >= 150 && childrenW < window.innerWidth - 2) {
+    } else if (childrenW >= 150 && childrenW < window.innerWidth - 6) {
       natW = childrenW;
     } else {
-      natW = Math.max(childrenW, bodyRect.width);
+      // Content already fills viewport width cleanly — keep current width instead of creeping +2px every frame!
+      natW = window.innerWidth;
     }
 
     let natH;
-    if (overflowH > window.innerHeight + 1) {
+    if (overflowH > window.innerHeight + 2) {
       natH = overflowH;
-    } else if (bodyRect.height >= 80 && bodyRect.height < window.innerHeight - 2) {
+    } else if (bodyRect.height >= 80 && bodyRect.height < window.innerHeight - 6) {
       natH = Math.max(bodyRect.height, childrenH);
-    } else if (childrenH >= 80 && childrenH < window.innerHeight - 2) {
+    } else if (childrenH >= 80 && childrenH < window.innerHeight - 6) {
       natH = childrenH;
     } else {
-      natH = Math.max(childrenH, bodyRect.height);
+      natH = window.innerHeight;
     }
 
-    // Add 2px anti-DPI-rounding cushion (+8px width only if vertical scrollbar is unavoidable > 720px)
-    const extraW = natH > 720 ? 8 : 2;
-    const w = Math.ceil(Math.max(180, Math.min(800, natW + extraW)));
+    // Account for 1px WS_BORDER on each side (+2px total) ONLY when sizing from real content, never compounding!
+    const extraW = natH > 716 ? 8 : 2;
+    const w = Math.ceil(Math.max(180, Math.min(800, natW + (natW === window.innerWidth ? 2 : extraW))));
     const h = Math.ceil(Math.max(100, Math.min(720, natH + 2)));
 
-    if (Math.abs(w - lastW) >= 2 || Math.abs(h - lastH) >= 2) {
-      lastW = w;
-      lastH = h;
-      resizes++;
-      try {
-        window.ipc.postMessage(JSON.stringify({ cmd: 'resize_popup', w, h }));
-      } catch(_) {}
+    // Deadzone: require >= 6px change after the initial fit so 1-4px DPI / scrollbar rounding NEVER oscillates!
+    const minDelta = resizes === 0 ? 2 : 6;
+    if (Math.abs(w - lastW) < minDelta && Math.abs(h - lastH) < minDelta) return;
+
+    // Flip-flop oscillation breaker: if we're asked to bounce back to a size we just left, lock at the larger size!
+    const key = w + 'x' + h;
+    const prevAt = recentSizes.get(key);
+    if (prevAt && (now - prevAt) < 2500) {
+      locked = true;
+      const safeW = Math.max(w, lastW);
+      const safeH = Math.max(h, lastH);
+      if (safeW !== lastW || safeH !== lastH) {
+        lastW = safeW;
+        lastH = safeH;
+        try {
+          window.ipc.postMessage(JSON.stringify({ cmd: 'resize_popup', w: safeW, h: safeH }));
+        } catch(_) {}
+      }
+      return;
     }
+
+    recentSizes.set(key, now);
+    lastW = w;
+    lastH = h;
+    resizes++;
+    ignoreUntil = now + 140;
+    try {
+      window.ipc.postMessage(JSON.stringify({ cmd: 'resize_popup', w, h }));
+    } catch(_) {}
   }
 
-  function schedule() {
-    if (!rafId) rafId = requestAnimationFrame(measureAndSync);
+  function schedule(immediate) {
+    if (locked || resizes >= 12) return;
+    if (immediate || resizes < 2) {
+      if (!rafId) rafId = requestAnimationFrame(measureAndSync);
+      return;
+    }
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = 0;
+      if (!rafId) rafId = requestAnimationFrame(measureAndSync);
+    }, 65);
   }
 
   function startObservers() {
     injectStyle();
-    schedule();
+    schedule(true);
     try {
-      const ro = new ResizeObserver(schedule);
-      if (document.documentElement) ro.observe(document.documentElement);
+      const ro = new ResizeObserver(() => schedule(false));
       if (document.body) {
         ro.observe(document.body);
         if (document.body.firstElementChild) ro.observe(document.body.firstElementChild);
       }
     } catch(_) {}
     try {
-      const mo = new MutationObserver(schedule);
-      if (document.documentElement) {
-        mo.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['class', 'style']
-        });
-      }
+      const mo = new MutationObserver(() => schedule(false));
       if (document.body) {
         mo.observe(document.body, {
           attributes: true,
-          attributeFilter: ['hidden', 'class', 'style'],
+          attributeFilter: ['hidden'],
           childList: true,
           subtree: true
         });
       }
     } catch(_) {}
     if (document.fonts && document.fonts.ready) {
-      document.fonts.ready.then(schedule).catch(() => {});
+      document.fonts.ready.then(() => schedule(true)).catch(() => {});
     }
-    setTimeout(schedule, 60);
-    setTimeout(schedule, 180);
-    setTimeout(schedule, 450);
-    setTimeout(schedule, 900);
+    setTimeout(() => schedule(true), 80);
+    setTimeout(() => schedule(true), 240);
+    setTimeout(() => schedule(false), 600);
   }
 
   if (document.readyState === 'loading') {

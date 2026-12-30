@@ -772,7 +772,7 @@ img.ferrum-tab-logo,
   position: relative;
   transition: background 0.12s, transform 0.12s;
 }
-.ext-top-btn:hover { background: var(--bg-hover); transform: translateY(-1px); }
+.ext-top-btn:hover { background: var(--bg-hover); }
 .ext-top-btn.active { background: var(--accent-soft); box-shadow: inset 0 0 0 1.5px var(--accent); }
 .ext-top-btn img { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; }
 .ext-top-btn::after {
