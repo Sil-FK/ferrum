@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Windows runtime DLLs copied by build.rs
+WebView2Loader.dll
+
+# Never commit personal browser profiles, passwords, or keys!
+vault.enc
+.vault.key
+settings.json
+browser_data.json
+extensions_state.json
+*.csv
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

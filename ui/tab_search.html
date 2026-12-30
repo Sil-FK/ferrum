@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tab Search</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-hover: #f1f3f4;
+      --bg-active: #e8eaed;
+      --icon-tile: #f1f3f4;
+      --icon-tile-active: #ffffff;
+      --divider: #e8eaed;
+      --text: #1f1f1f;
+      --text-sub: #5f6368;
+      --accent: #1a73e8;
+      --font: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, system-ui, sans-serif;
+    }
+    body.theme-dark {
+      --bg: #292a2d;
+      --bg-hover: rgba(255, 255, 255, 0.08);
+      --bg-active: rgba(255, 255, 255, 0.13);
+      --icon-tile: #35363a;
+      --icon-tile-active: #3c4043;
+      --divider: rgba(255, 255, 255, 0.1);
+      --text: #e8eaed;
+      --text-sub: #9aa0a6;
+      --accent: #8ab4f8;
+    }
+    body.theme-midnight {
+      --bg: #12141c;
+      --bg-hover: rgba(255, 255, 255, 0.07);
+      --bg-active: rgba(255, 255, 255, 0.12);
+      --icon-tile: #1a1e2a;
+      --icon-tile-active: #252b3b;
+      --divider: rgba(255, 255, 255, 0.09);
+      --text: #f1f5f9;
+      --text-sub: #94a3b8;
+      --accent: #7aa2f7;
+    }
+    body.theme-ocean {
+      --bg: #132b45;
+      --bg-hover: rgba(255, 255, 255, 0.08);
+      --bg-active: rgba(255, 255, 255, 0.14);
+      --icon-tile: #1c3d61;
+      --icon-tile-active: #244d78;
+      --divider: rgba(255, 255, 255, 0.12);
+      --text: #eef6ff;
+      --text-sub: #9cc0e4;
+      --accent: #60a5fa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    #shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      max-height: 560px;
+      background: var(--bg);
+    }
+    #search-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 15px 16px;
+      border-bottom: 1px solid var(--divider);
+      flex-shrink: 0;
+    }
+    #search-row svg {
+      width: 18px;
+      height: 18px;
+      color: var(--text-sub);
+      flex-shrink: 0;
+      shape-rendering: geometricPrecision;
+    }
+    #q {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13.5px;
+      min-width: 0;
+    }
+    #q::placeholder { color: var(--text-sub); }
+    #kbd-hint {
+      font-size: 12px;
+      color: var(--text-sub);
+      flex-shrink: 0;
+      letter-spacing: 0.01em;
+    }
+    #list {
+      overflow-y: auto;
+      padding: 4px 0 10px;
+      max-height: 506px;
+    }
+    #list::-webkit-scrollbar { width: 6px; }
+    #list::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.32); border-radius: 6px; }
+    #list::-webkit-scrollbar-track { background: transparent; }
+
+    .sec-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+    }
+    .sec-toggle {
+      width: 26px;
+      height: 26px;
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 110ms ease, transform 140ms ease;
+    }
+    .sec-toggle:hover { background: var(--bg-hover); color: var(--text); }
+    .sec-toggle.collapsed svg { transform: rotate(180deg); }
+    .sec-toggle svg { width: 18px; height: 18px; shape-rendering: geometricPrecision; transition: transform 140ms ease; }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 6px 16px;
+      cursor: pointer;
+      transition: background 90ms ease;
+      position: relative;
+    }
+    .row:hover { background: var(--bg-hover); }
+    .row.selected, .row.active-tab { background: var(--bg-active); }
+    .tile {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      background: var(--icon-tile);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      overflow: hidden;
+      transition: background 90ms ease;
+    }
+    .row:hover .tile,
+    .row.selected .tile,
+    .row.active-tab .tile {
+      background: var(--icon-tile-active);
+    }
+    .tile img {
+      width: 18px;
+      height: 18px;
+      object-fit: contain;
+      display: block;
+    }
+    .tile img.ferrum-logo {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      object-fit: cover;
+    }
+    .tile svg {
+      width: 18px;
+      height: 18px;
+      color: var(--text-sub);
+      shape-rendering: geometricPrecision;
+    }
+    .meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sub {
+      font-size: 12px;
+      color: var(--text-sub);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .xbtn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      opacity: 0.72;
+      transition: background 110ms ease, color 110ms ease, opacity 110ms ease;
+    }
+    .xbtn:hover { background: rgba(128, 128, 128, 0.22); color: var(--text); opacity: 1; }
+    .xbtn svg { width: 15px; height: 15px; shape-rendering: geometricPrecision; }
+    .empty {
+      padding: 14px 18px;
+      font-size: 12.5px;
+      color: var(--text-sub);
+    }
+  </style>
+</head>
+<body class="theme-light">
+  <div id="shell">
+    <div id="search-row">
+      <svg viewBox="0 -960 960 960" fill="currentColor"><path d="M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z"/></svg>
+      <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Rechercher dans les onglets" />
+      <span id="kbd-hint">Ctrl+Maj+A</span>
+    </div>
+    <div id="list"></div>
+  </div>
+  <script>
+    (function () {
+      const L = {
+        fr: { ph: 'Rechercher dans les onglets', open: 'Onglets ouverts', closed: 'Récemment fermés', empty: 'Aucun onglet trouvé.', now: 'À l’instant', sec: 'Il y a {n} s', min: 'Il y a {n} min', hr: 'Il y a {n} h', day: 'Il y a {n} j' },
+        en: { ph: 'Search tabs', open: 'Open tabs', closed: 'Recently closed', empty: 'No matching tabs.', now: 'Just now', sec: '{n}s ago', min: '{n} min ago', hr: '{n} hr ago', day: '{n} d ago' },
+        tr: { ph: 'Sekmelerde ara', open: 'Açık sekmeler', closed: 'Son kapatılanlar', empty: 'Sekme bulunamadı.', now: 'Az önce', sec: '{n} sn önce', min: '{n} dk önce', hr: '{n} sa önce', day: '{n} gün önce' },
+        es: { ph: 'Buscar pestañas', open: 'Pestañas abiertas', closed: 'Cerradas recientemente', empty: 'Sin resultados.', now: 'Ahora', sec: 'Hace {n} s', min: 'Hace {n} min', hr: 'Hace {n} h', day: 'Hace {n} d' },
+        de: { ph: 'Tabs durchsuchen', open: 'Offene Tabs', closed: 'Zuletzt geschlossen', empty: 'Keine Tabs gefunden.', now: 'Gerade eben', sec: 'Vor {n} Sek.', min: 'Vor {n} Min.', hr: 'Vor {n} Std.', day: 'Vor {n} T.' },
+        it: { ph: 'Cerca schede', open: 'Schede aperte', closed: 'Chiuse di recente', empty: 'Nessuna scheda.', now: 'Adesso', sec: '{n} s fa', min: '{n} min fa', hr: '{n} h fa', day: '{n} g fa' },
+        pt: { ph: 'Pesquisar abas', open: 'Abas abertas', closed: 'Fechadas recentemente', empty: 'Nenhuma aba.', now: 'Agora', sec: 'Há {n} s', min: 'Há {n} min', hr: 'Há {n} h', day: 'Há {n} d' },
+        nl: { ph: 'Tabbladen zoeken', open: 'Geopende tabbladen', closed: 'Recent gesloten', empty: 'Geen tabbladen.', now: 'Nu', sec: '{n} s geleden', min: '{n} min geleden', hr: '{n} u geleden', day: '{n} d geleden' },
+        ar: { ph: 'البحث في الألسنة', open: 'الألسنة المفتوحة', closed: 'المغلقة مؤخراً', empty: 'لا توجد نتائج.', now: 'الآن', sec: 'منذ {n} ث', min: 'منذ {n} د', hr: 'منذ {n} س', day: 'منذ {n} ي' },
+        ru: { ph: 'Поиск по вкладкам', open: 'Открытые вкладки', closed: 'Недавно закрытые', empty: 'Вкладки не найдены.', now: 'Только что', sec: '{n} с назад', min: '{n} мин назад', hr: '{n} ч назад', day: '{n} дн назад' }
+      };
+
+      let data = { tabs: [], closed: [], active_tab_id: 0, theme: 'light', lang: 'fr' };
+      let closedCollapsed = false;
+      let selIdx = 0;
+
+      function post(cmd, extra = {}) {
+        try { window.ipc.postMessage(JSON.stringify({ cmd, ...extra })); } catch (_) {}
+      }
+      function esc(s) {
+        return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+      }
+      function txt() { return L[data.lang] || L.fr; }
+      function relTime(iso) {
+        if (!iso) return txt().now;
+        const diff = Math.max(1, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+        if (diff < 60) return txt().sec.replace('{n}', diff);
+        const m = Math.floor(diff / 60);
+        if (m < 60) return txt().min.replace('{n}', m);
+        const h = Math.floor(m / 60);
+        if (h < 24) return txt().hr.replace('{n}', h);
+        return txt().day.replace('{n}', Math.floor(h / 24));
+      }
+      function domainOf(url) {
+        try {
+          if (url.startsWith('ferrum://')) return url;
+          return new URL(url).hostname;
+        } catch (_) { return url || ''; }
+      }
+      function iconHtml(url) {
+        if (!url || url.startsWith('ferrum://')) {
+          return '<img class="ferrum-logo" src="logo.png" alt="Ferrum" />';
+        }
+        try {
+          const u = new URL(url);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            const fav = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(u.hostname) + '&sz=64';
+            return `<img src="${esc(fav)}" onerror="this.style.display='none'" />`;
+          }
+        } catch (_) {}
+        return '<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z"/></svg>';
+      }
+
+      const X_SVG = '<svg viewBox="0 -960 960 960" fill="currentColor"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/></svg>';
+      const CHEV_SVG = '<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M480-528 296-344l-56-56 240-240 240 240-56 56-184-184Z"/></svg>';
+
+      function reportHeight() {
+        requestAnimationFrame(() => {
+          const sr = document.getElementById('search-row');
+          const list = document.getElementById('list');
+          if (!sr || !list) return;
+          const natural = Math.ceil(sr.offsetHeight + list.scrollHeight + 2);
+          const h = Math.min(560, Math.max(140, natural));
+          post('resize', { h });
+        });
+      }
+
+      function render() {
+        const t = txt();
+        const q = (document.getElementById('q').value || '').trim().toLowerCase();
+        document.getElementById('q').placeholder = t.ph;
+        document.body.className = 'theme-' + (data.theme || 'light');
+
+        const openTabs = (data.tabs || []).filter(tb =>
+          !q || (tb.title || '').toLowerCase().includes(q) || (tb.url || '').toLowerCase().includes(q)
+        );
+        const closedTabs = (data.closed || []).filter(c =>
+          !q || (c.title || '').toLowerCase().includes(q) || (c.url || '').toLowerCase().includes(q)
+        );
+
+        const list = document.getElementById('list');
+        const rows = [];
+        let html = `<div class="sec-hdr"><span>${esc(t.open)}</span></div>`;
+        if (openTabs.length === 0) {
+          html += `<div class="empty">${esc(t.empty)}</div>`;
+        } else {
+          openTabs.forEach((tb) => {
+            const rIdx = rows.length;
+            rows.push({ kind: 'open', id: tb.id });
+            const isAct = tb.id === data.active_tab_id;
+            const sub = domainOf(tb.url) + ' • ' + t.now;
+            html += `
+              <div class="row ${isAct ? 'active-tab' : ''} ${rIdx === selIdx ? 'selected' : ''}" data-ridx="${rIdx}" data-kind="open" data-id="${tb.id}">
+                <div class="tile">${iconHtml(tb.url)}</div>
+                <div class="meta">
+                  <div class="title">${esc(tb.title || 'Nouvel onglet')}</div>
+                  <div class="sub">${esc(sub)}</div>
+                </div>
+                <button class="xbtn" data-close-id="${tb.id}" title="Fermer">${X_SVG}</button>
+              </div>
+            `;
+          });
+        }
+
+        if (closedTabs.length > 0) {
+          html += `
+            <div class="sec-hdr" style="margin-top:4px;">
+              <span>${esc(t.closed)}</span>
+              <button class="sec-toggle ${closedCollapsed ? 'collapsed' : ''}" id="toggle-closed">${CHEV_SVG}</button>
+            </div>
+          `;
+          if (!closedCollapsed) {
+            closedTabs.forEach((c) => {
+              const rIdx = rows.length;
+              rows.push({ kind: 'closed', url: c.url });
+              const sub = domainOf(c.url) + ' • ' + relTime(c.closed_at);
+              html += `
+                <div class="row ${rIdx === selIdx ? 'selected' : ''}" data-ridx="${rIdx}" data-kind="closed" data-url="${esc(c.url)}">
+                  <div class="tile">${iconHtml(c.url)}</div>
+                  <div class="meta">
+                    <div class="title">${esc(c.title || domainOf(c.url))}</div>
+                    <div class="sub">${esc(sub)}</div>
+                  </div>
+                </div>
+              `;
+            });
+          }
+        }
+
+        list.innerHTML = html;
+        list._rows = rows;
+        if (selIdx >= rows.length) selIdx = Math.max(0, rows.length - 1);
+
+        const tog = document.getElementById('toggle-closed');
+        if (tog) tog.onclick = (e) => { e.stopPropagation(); closedCollapsed = !closedCollapsed; render(); };
+
+        list.querySelectorAll('.row').forEach(el => {
+          el.onclick = (e) => {
+            if (e.target.closest('.xbtn')) return;
+            if (el.dataset.kind === 'open') post('switch_tab', { id: Number(el.dataset.id) });
+            else post('reopen_closed', { url: el.dataset.url });
+          };
+        });
+        list.querySelectorAll('.xbtn').forEach(btn => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            post('close_tab', { id: Number(btn.dataset.closeId) });
+          };
+        });
+        reportHeight();
+      }
+
+      const qEl = document.getElementById('q');
+      qEl.addEventListener('input', () => { selIdx = 0; render(); });
+      window.addEventListener('keydown', (e) => {
+        const list = document.getElementById('list');
+        const rows = (list && list._rows) || [];
+        if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a')) {
+          e.preventDefault();
+          post('close');
+          return;
+        }
+        if (e.key === 'ArrowDown' && rows.length) {
+          e.preventDefault();
+          selIdx = (selIdx + 1) % rows.length;
+          render();
+        } else if (e.key === 'ArrowUp' && rows.length) {
+          e.preventDefault();
+          selIdx = (selIdx - 1 + rows.length) % rows.length;
+          render();
+        } else if (e.key === 'Enter' && rows[selIdx]) {
+          e.preventDefault();
+          const r = rows[selIdx];
+          if (r.kind === 'open') post('switch_tab', { id: r.id });
+          else post('reopen_closed', { url: r.url });
+        }
+      });
+
+      window.__setTabSearchData = function (next, resetQuery) {
+        data = next || data;
+        if (resetQuery) {
+          qEl.value = '';
+          selIdx = 0;
+        }
+        render();
+        if (resetQuery) {
+          setTimeout(() => { qEl.focus(); qEl.select(); }, 10);
+        }
+      };
+
+      post('ready');
+    })();
+  </script>
+</body>
+</html>

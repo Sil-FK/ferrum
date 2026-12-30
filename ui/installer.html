@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Installation — Ferrum</title>
+  <style>
+    :root {
+      --bg: #14161b;
+      --surface: #1d2027;
+      --surface-2: #252933;
+      --border: rgba(255,255,255,0.11);
+      --text: #f1f3f7;
+      --muted: #9aa3b2;
+      --accent: #4285f4;
+      --accent-h: #5a95f5;
+      --accent-soft: rgba(66,133,244,0.16);
+      --success: #34d399;
+      --success-soft: rgba(52,211,153,0.16);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: radial-gradient(circle at 12% 0%, rgba(66,133,244,0.22), transparent 46%),
+                  radial-gradient(circle at 92% 100%, rgba(52,168,83,0.14), transparent 42%),
+                  var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+    }
+    .app {
+      display: flex; flex-direction: column; height: 100vh; width: 100vw;
+    }
+
+    .step-bar {
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 16px 24px 8px; flex-shrink: 0;
+    }
+    .pill {
+      padding: 4px 12px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: var(--surface-2); color: var(--muted);
+    }
+    .pill.active { background: var(--accent); color: #fff; }
+    .pill.done { background: var(--success-soft); color: var(--success); }
+    .line { width: 22px; height: 2px; background: var(--border); border-radius: 2px; }
+
+    .content-area {
+      flex: 1; overflow-y: auto; padding: 12px 30px 14px;
+      display: flex; flex-direction: column;
+    }
+    .screen { display: none; flex-direction: column; flex: 1; animation: fadeUp 160ms cubic-bezier(0.2,0,0,1); }
+    .screen.active { display: flex; }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    .hero { text-align: center; margin-bottom: 16px; }
+    .hero h1 { font-size: 24px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.4px; }
+    .hero p { color: var(--muted); font-size: 13px; }
+    .tag-row { display: inline-flex; gap: 7px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+    .tag {
+      font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+      background: var(--accent-soft); color: #8ab4f8;
+    }
+    .tag-g { background: var(--success-soft); color: var(--success); }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .feat {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; display: flex; gap: 11px; align-items: flex-start;
+    }
+    .feat-ic {
+      width: 32px; height: 32px; border-radius: 9px; background: var(--accent-soft);
+      color: #8ab4f8; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .feat h3 { font-size: 13px; margin-bottom: 3px; color: var(--text); }
+    .feat p { font-size: 11.5px; color: var(--muted); line-height: 1.42; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; margin-bottom: 12px;
+    }
+    .lbl { font-size: 12px; color: var(--muted); margin-bottom: 6px; display: block; font-weight: 500; }
+    .path-row { display: flex; gap: 8px; }
+    .inp {
+      flex: 1; height: 35px; padding: 0 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: #0f1116; color: var(--text);
+      font-family: Consolas, monospace; font-size: 12px; outline: none; user-select: text;
+    }
+    .chk-row {
+      display: flex; align-items: center; gap: 10px; padding: 8px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.06); cursor: pointer; font-size: 13px;
+    }
+    .chk-row:last-child { border-bottom: none; }
+    .chk-row input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
+    .chk-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+    .prog-wrap { margin: 18px 0 14px; }
+    .prog-track { width: 100%; height: 10px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
+    .prog-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, #4285f4, #34d399);
+      border-radius: 99px; transition: width 240ms ease;
+    }
+    .prog-head { display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 12.5px; font-weight: 600; }
+    .log-box {
+      background: #0e1015; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; font-family: Consolas, monospace; font-size: 11.5px;
+      color: #a7f3d0; min-height: 160px; max-height: 220px; overflow-y: auto; line-height: 1.65;
+      white-space: pre-wrap;
+    }
+
+    .done-hero { text-align: center; margin: auto 0; padding: 16px 0; }
+    .done-circle {
+      width: 66px; height: 66px; margin: 0 auto 14px; border-radius: 50%;
+      background: var(--success-soft); color: var(--success);
+      display: flex; align-items: center; justify-content: center;
+      border: 2px solid var(--success);
+    }
+
+    /* Always-visible pinned bottom action bar (never clipped at any DPI!) */
+    .footer-bar {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 12px 30px; background: rgba(20,22,27,0.95);
+      border-top: 1px solid var(--border); flex-shrink: 0;
+    }
+    .btn {
+      height: 36px; padding: 0 18px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); font-family: inherit;
+      font-size: 13px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 7px; transition: background 0.12s;
+    }
+    .btn:hover { background: #313644; }
+    .btn:disabled { opacity: 0.45; cursor: default; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-h); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="step-bar">
+      <span class="pill active" id="p0">1. Points forts</span>
+      <span class="line"></span>
+      <span class="pill" id="p1">2. Options</span>
+      <span class="line"></span>
+      <span class="pill" id="p2">3. Installation</span>
+      <span class="line"></span>
+      <span class="pill" id="p3">4. Terminé</span>
+    </div>
+
+    <div class="content-area">
+      <!-- SCREEN 0: FEATURES -->
+      <div class="screen active" id="s0">
+        <div class="hero">
+          <img src="/*__FERRUM_LOGO__*/" alt="Ferrum" style="width:62px;height:62px;border-radius:50%;display:block;margin:0 auto 6px;" />
+          <h1>Ferrum</h1>
+          <p>Le navigateur nouvelle génération en <strong>Rust</strong> — développé par <strong>Sil-FK</strong>.</p>
+          <div class="tag-row">
+            <span class="tag">~25 Mo RAM Moteur</span>
+            <span class="tag tag-g">Mode Jeu 0% CPU/GPU</span>
+            <span class="tag">Anti-Piratage AES-256</span>
+            <span class="tag">Multi-Profils Google</span>
+          </div>
+        </div>
+
+        <div class="grid">
+          <div class="feat">
+            <div class="feat-ic">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <div>
+              <h3>Vitesse Rust &amp; Économie de RAM</h3>
+              <p>Mise en veille automatique des onglets inactifs, 0 % CPU au repos et interface fluide à 60+ FPS.</p>
+            </div>
+          </div>
+          <div class="feat">
+            <div class="feat-ic">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <div>
+              <h3>Coffre Anti-Piratage AES-256</h3>
+              <p>Chiffrement Windows DPAPI + mode Mot de passe Maître PBKDF2-250k sans aucune clé sur le disque.</p>
+            </div>
+          </div>
+          <div class="feat">
+            <div class="feat-ic">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
+            </div>
+            <div>
+              <h3>Extensions Chrome &amp; Traducteur</h3>
+              <p>Compatible Chrome Web Store, bloqueur de pubs natif, traduction complète instantanée et inspecteur intégré.</p>
+            </div>
+          </div>
+          <div class="feat">
+            <div class="feat-ic">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </div>
+            <div>
+              <h3>Migration en 1 clic</h3>
+              <p>Importez rapidement vos favoris (Chrome AccountBookmarks inclus), historique, extensions et mots de passe.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SCREEN 1: OPTIONS -->
+      <div class="screen" id="s1">
+        <div style="margin-bottom:12px;">
+          <h2 style="font-size:19px;margin-bottom:4px;">Options d'installation</h2>
+          <p style="color:var(--muted);font-size:12.5px;">Choisissez l'emplacement et les raccourcis souhaités (aucun droit administrateur requis).</p>
+        </div>
+
+        <div class="card">
+          <label class="lbl">Dossier d'installation</label>
+          <div class="path-row">
+            <input class="inp" id="install-dir" readonly />
+            <button class="btn" id="btn-browse">Parcourir...</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <label class="chk-row">
+            <input type="checkbox" id="opt-desktop" checked />
+            <div>
+              <div>Créer un raccourci sur le Bureau</div>
+              <div class="chk-sub">Accès direct avec le logo officiel Ferrum.</div>
+            </div>
+          </label>
+          <label class="chk-row">
+            <input type="checkbox" id="opt-startmenu" checked />
+            <div>
+              <div>Ajouter au Menu Démarrer Windows</div>
+              <div class="chk-sub">Retrouvez Ferrum dans la recherche Windows et les programmes.</div>
+            </div>
+          </label>
+          <label class="chk-row">
+            <input type="checkbox" id="opt-welcome" checked />
+            <div>
+              <div>Ouvrir l'assistant d'import (Chrome / Edge / Brave / Opera) au lancement</div>
+              <div class="chk-sub">Récupère vos favoris, extensions, historique et mots de passe en 1 clic.</div>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <!-- SCREEN 2: INSTALLING -->
+      <div class="screen" id="s2">
+        <div style="margin-bottom:8px;">
+          <h2 style="font-size:19px;margin-bottom:4px;">Installation de Ferrum en cours...</h2>
+          <p style="color:var(--muted);font-size:12.5px;">Déploiement rapide du moteur Rust et configuration des raccourcis Windows.</p>
+        </div>
+
+        <div class="prog-wrap">
+          <div class="prog-head">
+            <span id="prog-label">Préparation...</span>
+            <span id="prog-pct">0%</span>
+          </div>
+          <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
+        </div>
+
+        <div class="log-box" id="log-box">Initialisation...</div>
+      </div>
+
+      <!-- SCREEN 3: DONE -->
+      <div class="screen" id="s3">
+        <div class="done-hero">
+          <div class="done-circle">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </div>
+          <h2 style="font-size:22px;margin-bottom:8px;">Ferrum est installé !</h2>
+          <p style="color:var(--muted);font-size:13.5px;max-width:490px;margin:0 auto 14px;line-height:1.55;">
+            Tout est prêt. Vos raccourcis Windows ont été créés et vous pouvez importer tous vos favoris Chrome / Edge / Brave dès le lancement.
+          </p>
+          <div id="done-path" style="font-family:Consolas,monospace;font-size:12px;color:#8ab4f8;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ALWAYS-VISIBLE PINNED FOOTER -->
+    <div class="footer-bar">
+      <div id="foot-left">
+        <span id="foot-note" style="color:var(--muted);font-size:12px;">Développé par Sil-FK • Sans droits admin • Désinstallation propre</span>
+        <button class="btn hidden" id="back-s0">&larr; Retour</button>
+        <button class="btn hidden" id="btn-finish-close">Fermer</button>
+      </div>
+      <div id="foot-right">
+        <button type="button" class="btn btn-primary" id="go-s1">Continuer &rarr;</button>
+        <button type="button" class="btn btn-primary hidden" id="start-install">Installer Ferrum</button>
+        <button type="button" class="btn btn-primary hidden" id="btn-installing" disabled>Installation en cours...</button>
+        <button type="button" class="btn btn-primary hidden" id="btn-launch-now">Lancer Ferrum maintenant &rarr;</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      function sendIpc(cmd, payload = {}) {
+        try {
+          window.ipc.postMessage(JSON.stringify({ cmd, ...payload }));
+        } catch (e) {
+          console.error(e);
+        }
+      }
+
+      let currentStep = 0;
+      function setStep(idx) {
+        currentStep = idx;
+        for (let i = 0; i < 4; i++) {
+          document.getElementById('s' + i).classList.toggle('active', i === idx);
+          const p = document.getElementById('p' + i);
+          p.classList.toggle('active', i === idx);
+          p.classList.toggle('done', i < idx);
+        }
+        document.getElementById('foot-note').classList.toggle('hidden', idx !== 0);
+        document.getElementById('back-s0').classList.toggle('hidden', idx !== 1);
+        document.getElementById('btn-finish-close').classList.toggle('hidden', idx !== 3);
+
+        document.getElementById('go-s1').classList.toggle('hidden', idx !== 0);
+        document.getElementById('start-install').classList.toggle('hidden', idx !== 1);
+        document.getElementById('btn-installing').classList.toggle('hidden', idx !== 2);
+        document.getElementById('btn-launch-now').classList.toggle('hidden', idx !== 3);
+      }
+
+      document.getElementById('go-s1').addEventListener('click', () => setStep(1));
+      document.getElementById('back-s0').addEventListener('click', () => setStep(0));
+      document.getElementById('btn-browse').addEventListener('click', () => sendIpc('pick_dir'));
+      document.getElementById('start-install').addEventListener('click', () => {
+        setStep(2);
+        const box = document.getElementById('log-box');
+        box.style.color = '#a7f3d0';
+        box.textContent = '';
+        sendIpc('run_install', {
+          install_dir: document.getElementById('install-dir').value,
+          desktop_shortcut: document.getElementById('opt-desktop').checked,
+          start_menu_shortcut: document.getElementById('opt-startmenu').checked,
+          open_welcome: document.getElementById('opt-welcome').checked
+        });
+      });
+      document.getElementById('btn-finish-close').addEventListener('click', () => sendIpc('close'));
+      document.getElementById('btn-launch-now').addEventListener('click', () => sendIpc('launch_and_close', {
+        install_dir: document.getElementById('install-dir').value,
+        open_welcome: document.getElementById('opt-welcome').checked
+      }));
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          if (currentStep === 0) document.getElementById('go-s1').click();
+          else if (currentStep === 1) document.getElementById('start-install').click();
+          else if (currentStep === 3) document.getElementById('btn-launch-now').click();
+        }
+      });
+
+      window.__instInit = function(defaultDir) {
+        document.getElementById('install-dir').value = defaultDir;
+      };
+      window.__instSetDir = function(dir) {
+        document.getElementById('install-dir').value = dir;
+      };
+      window.__instProgress = function(pct, label, line) {
+        document.getElementById('prog-fill').style.width = pct + '%';
+        document.getElementById('prog-pct').textContent = pct + '%';
+        document.getElementById('prog-label').textContent = label;
+        if (line) {
+          const box = document.getElementById('log-box');
+          box.textContent += (box.textContent ? '\n' : '') + '✓ ' + line;
+          box.scrollTop = box.scrollHeight;
+        }
+      };
+      window.__instDone = function(installedDir) {
+        document.getElementById('done-path').textContent = installedDir;
+        setStep(3);
+      };
+      window.__instError = function(msg) {
+        const box = document.getElementById('log-box');
+        box.style.color = '#f28b82';
+        box.textContent += '\n✕ ERREUR : ' + msg;
+        document.getElementById('btn-installing').classList.add('hidden');
+        document.getElementById('back-s0').classList.remove('hidden');
+      };
+
+      sendIpc('ready');
+    })();
+  </script>
+</body>
+</html>

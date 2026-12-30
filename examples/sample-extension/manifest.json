@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Ferrum Reading Progress Bar",
+  "version": "1.0.0",
+  "author": "Ferrum Community",
+  "description": "Ajoute une barre de progression fine et colorée en haut de chaque page web pendant que tu défiles.",
+  "permissions": ["activeTab"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["style.css"]
+    }
+  ]
+}

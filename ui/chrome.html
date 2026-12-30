@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ferrum</title>
+  <style>/*__FERRUM_CSS__*/</style>
+</head>
+<body class="/*__FERRUM_THEME__*/">
+  <!-- Native Frameless Window Resize Borders -->
+  <div class="resize-handle resize-n" data-resize="North"></div>
+  <div class="resize-handle resize-s" data-resize="South"></div>
+  <div class="resize-handle resize-w" data-resize="West"></div>
+  <div class="resize-handle resize-e" data-resize="East"></div>
+  <div class="resize-handle resize-nw" data-resize="NorthWest"></div>
+  <div class="resize-handle resize-ne" data-resize="NorthEast"></div>
+  <div class="resize-handle resize-sw" data-resize="SouthWest"></div>
+  <div class="resize-handle resize-se" data-resize="SouthEast"></div>
+
+  <!-- Tab Detach Visual Pill -->
+  <div id="detach-hint" class="hidden">
+    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+    <span>Relâcher pour détacher l'onglet dans une nouvelle fenêtre</span>
+  </div>
+  <!-- Bookmark Folder -> Bar Drag Ghost & Live Drop Line -->
+  <div id="bm-drag-ghost" class="hidden"></div>
+  <div id="bm-drop-indicator" class="hidden"></div>
+
+  <div id="app-shell">
+    <!-- CHROME HEADER -->
+    <header id="chrome-header">
+      <!-- 1. TAB STRIP -->
+      <div id="tab-strip">
+        <button id="btn-tab-search" title="Rechercher dans les onglets (Ctrl+Maj+A)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M480-344 240-584l56-56 184 184 184-184 56 56-240 240Z"/></svg>
+        </button>
+
+        <button class="brand-btn" id="brand-btn" title="Ferrum (Rust) par Sil-FK — Accueil Google">
+          <img id="ferrum-brand-logo" src="/*__FERRUM_LOGO__*/" alt="Ferrum" style="width:22px;height:22px;border-radius:50%;display:block;" />
+        </button>
+
+        <div id="tabs-container"></div>
+
+        <button id="btn-new-tab" title="Nouvel onglet (Ctrl+T)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z"/></svg>
+        </button>
+
+        <div id="drag-spacer" title="Double-clic pour agrandir"></div>
+
+        <div id="window-controls">
+          <button class="win-btn" id="win-min" title="Réduire">
+            <svg width="11" height="11" viewBox="0 0 12 12"><line x1="1" y1="6" x2="11" y2="6" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button class="win-btn" id="win-max" title="Agrandir / Restaurer">
+            <svg width="11" height="11" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button class="win-btn close" id="win-close" title="Fermer">
+            <svg width="11" height="11" viewBox="0 0 12 12"><line x1="2" y1="2" x2="10" y2="10" stroke="currentColor" stroke-width="1.3"/><line x1="10" y1="2" x2="2" y2="10" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 2. NAVIGATION TOOLBAR (Crisp Filled Material Symbols Rounded Vectors — Zero Pixelation!) -->
+      <div id="toolbar">
+        <button class="icon-btn" id="btn-back" title="Précédent (Alt+←)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="m313-440 224 224-57 56-320-320 320-320 57 56-224 224h487v80H313Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-forward" title="Suivant (Alt+→)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-reload" title="Actualiser (Ctrl+R)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-home" title="Page d'accueil Google">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M240-200h120v-240h240v240h120v-360L480-740 240-560v360Zm-80 80v-480l320-240 320 240v480H520v-240h-80v240H160Zm320-350Z"/></svg>
+        </button>
+
+        <!-- GOOGLE OMNIBOX -->
+        <div id="omnibox-wrap">
+          <span id="omnibox-icon" title="Recherche exclusive Google"></span>
+          <input
+            id="omnibox-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Rechercher sur Google ou saisir une URL..."
+          />
+          <button class="omni-pill-btn hidden" id="btn-translate" title="Traduire cette page en français sans recharger (Alt+T)">
+            <svg class="ic ic-sm ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="m476-80 182-480h84L924-80h-84l-43-122H603L560-80h-84ZM160-200l-56-56 202-202q-35-35-63.5-80T190-640h84q20 39 40 68t48 58q33-33 68.5-92.5T484-720H40v-80h280v-80h80v80h280v80H564q-21 72-63 148t-83 116l96 98-30 82-122-125-202 201Zm468-72h144l-72-204-72 204Z"/></svg>
+          </button>
+          <button class="omni-pill-btn hidden" id="btn-copy-url" title="Copier le lien">
+            <svg class="ic ic-sm ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M440-280H280q-83 0-141.5-58.5T80-480q0-83 58.5-141.5T280-680h160v80H280q-50 0-85 35t-35 85q0 50 35 85t85 35h160v80ZM320-440v-80h320v80H320Zm200 160v-80h160q50 0 85-35t35-85q0-50-35-85t-85-35H520v-80h160q83 0 141.5 58.5T880-480q0 83-58.5 141.5T680-280H520Z"/></svg>
+          </button>
+          <button class="omni-pill-btn hidden" id="btn-zoom-pill" title="Réinitialiser le zoom (Ctrl+0)">100%</button>
+          <button class="omni-pill-btn shield-on" id="btn-shield" title="Ferrum Shield (Anti-Pub & Trackers)">
+            <svg class="ic ic-sm ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Zm0-84q104-33 172-132t68-220v-189l-240-90-240 90v189q0 121 68 220t172 132Zm0-316Z"/></svg>
+            <span id="shield-count">0</span>
+          </button>
+          <button class="omni-pill-btn" id="btn-omni-pass" title="Mots de passe & Connexion rapide (Alt+P)">
+            <svg class="ic ic-sm ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z"/></svg>
+            <span id="omni-pass-count"></span>
+          </button>
+          <button class="omni-pill-btn" id="btn-star" title="Ajouter aux favoris (Ctrl+D)"></button>
+        </div>
+
+        <span class="incognito-tag hidden" id="incognito-badge">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h18"/><path d="M5 11l2-6h10l2 6"/><circle cx="8" cy="16" r="2.5"/><circle cx="16" cy="16" r="2.5"/><path d="M10.5 16h3"/></svg>
+          Privé
+        </span>
+
+        <!-- CHROME EXTENSIONS PILL (Pinned Extensions + Puzzle Button) -->
+        <div id="extensions-pill-group">
+          <div id="active-extensions-bar"></div>
+          <button class="icon-btn" id="btn-extensions" title="Extensions">
+            <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M360-120H200q-33 0-56.5-23.5T120-200v-152q48-15 84-44.5t36-83.5q0-54-36-83.5T120-608v-152q0-33 23.5-56.5T200-840h160q17-41 47-60.5t73-19.5q43 0 73 19.5t47 60.5h160q33 0 56.5 23.5T840-760v160q41 17 60.5 47t19.5 73q0 43-19.5 73T840-360v160q0 33-23.5 56.5T760-120H600q-11-52-41-86t-79-34q-49 0-79 34t-41 86Zm-160-80h102q24-56 71-88t107-32q60 0 107 32t71 88h102v-220h48q17 0 28.5-11.5T848-460q0-17-11.5-28.5T808-500h-48v-260H540v-48q0-17-11.5-28.5T500-848q-17 0-28.5 11.5T460-808v48H200v96q54 24 87 71t33 113q0 66-33 113t-87 71v96Z"/></svg>
+          </button>
+        </div>
+
+        <!-- TOP-1 SMART TOOLBAR ACTIONS -->
+        <button class="icon-btn" id="btn-ram-saver" title="Économiseur de RAM — Mettre en veille les onglets inactifs">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="m422-232 207-248H469l29-227-185 267h139l-30 208ZM320-80l40-280H160l360-520h80l-40 320h240L400-80h-80Zm151-390Z"/></svg>
+          <span class="badge-dot hidden" id="sleep-badge"></span>
+        </button>
+        <button class="icon-btn" id="btn-passwords" title="Mots de passe & Saisie automatique (Alt+P)">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-downloads" title="Téléchargements (Ctrl+J)">
+          <svg class="dl-ring-svg hidden" id="dl-ring-svg" viewBox="0 0 32 32">
+            <circle class="dl-ring-bg" cx="16" cy="16" r="13.5" />
+            <circle class="dl-ring-fill" id="dl-ring-fill" cx="16" cy="16" r="13.5" />
+          </svg>
+          <svg class="ic ic-fill" id="dl-btn-icon" viewBox="0 -960 960 960" fill="currentColor"><path d="M480-320 280-520l56-58 104 104v-326h80v326l104-104 56 58-200 200ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z"/></svg>
+          <span class="badge-dot hidden" id="dl-badge"></span>
+        </button>
+        <button class="icon-btn" id="btn-notes" title="Notes rapides quotidiennes">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM320-280h320v-80H320v80Zm0-160h320v-80H320v80Zm-80-360v200-200 640-640Z"/></svg>
+        </button>
+
+        <div class="toolbar-sep"></div>
+
+        <!-- AUTO-UPDATE PILL (Appears automatically when a new GitHub Release is available!) -->
+        <button class="update-pill-btn hidden" id="btn-update-pill" title="Nouvelle mise à jour Ferrum disponible — Cliquer pour installer en 1 clic">
+          <svg class="ic ic-sm ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M440-160v-487L216-423l-56-57 320-320 320 320-56 57-224-224v487h-80Z"/></svg>
+          <span id="update-pill-text">Mise à jour</span>
+        </button>
+
+        <button class="profile-btn" id="btn-profile" title="Profil & Compte Google"></button>
+
+        <button class="icon-btn" id="btn-menu" title="Menu principal Ferrum">
+          <svg class="ic ic-fill" viewBox="0 -960 960 960" fill="currentColor"><path d="M480-160q-33 0-56.5-23.5T400-240q0-33 23.5-56.5T480-320q33 0 56.5 23.5T560-240q0 33-23.5 56.5T480-160Zm0-240q-33 0-56.5-23.5T400-480q0-33 23.5-56.5T480-560q33 0 56.5 23.5T560-480q0 33-23.5 56.5T480-400Zm0-240q-33 0-56.5-23.5T400-720q0-33 23.5-56.5T480-800q33 0 56.5 23.5T560-720q0 33-23.5 56.5T480-640Z"/></svg>
+        </button>
+      </div>
+
+      <!-- 3. BOOKMARKS BAR -->
+      <div id="bookmarks-bar"></div>
+
+      <!-- 4. TAB / BOOKMARK / EXTENSION QUICK ACTIONS BAR -->
+      <div id="tab-context-bar" class="hidden"></div>
+
+      <!-- 4b. CHROME WEB STORE AUTO-INSTALL BANNER -->
+      <div id="cws-banner" class="hidden">
+        <span class="sp-title">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Extension Chrome Web Store détectée — Installer directement dans Ferrum ?
+        </span>
+        <button class="btn btn-primary btn-sm" id="cws-install-btn">Télécharger &amp; Installer sur Ferrum</button>
+        <button class="icon-btn" id="cws-dismiss-btn" style="width:26px;height:26px;margin-left:auto;">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- 4c. GITHUB AUTO-UPDATE NOTIFICATION BANNER -->
+      <div id="update-banner" class="hidden">
+        <span class="upd-banner-title">
+          <svg class="ic ic-fill" style="color:#10b981;" viewBox="0 -960 960 960" fill="currentColor"><path d="M440-160v-487L216-423l-56-57 320-320 320 320-56 57-224-224v487h-80Z"/></svg>
+          <span id="upd-banner-text">Nouvelle version de Ferrum disponible !</span>
+        </span>
+        <div class="upd-banner-prog hidden" id="upd-banner-prog">
+          <div class="upd-progress-track"><div class="upd-progress-fill" id="upd-banner-fill" style="width:0%;"></div></div>
+          <span class="upd-banner-stats" id="upd-banner-stats">0%</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;margin-left:auto;">
+          <button class="btn btn-sm" id="upd-info-btn">Nouveautés</button>
+          <button class="btn btn-primary btn-sm" id="upd-now-btn" style="background:#10b981;border-color:#10b981;color:#fff;">Mettre à jour (1 clic)</button>
+          <button class="icon-btn" id="upd-dismiss-btn" title="Plus tard" style="width:26px;height:26px;">
+            <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 5. OMNIBOX LIVE GOOGLE SUGGESTIONS -->
+      <div id="omnibox-dropdown" class="hidden"></div>
+
+      <!-- 6. SAVE PASSWORD BANNER -->
+      <div id="save-password-bar" class="hidden">
+        <span class="sp-title">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          Enregistrer le mot de passe pour <strong id="sp-domain"></strong> ?
+        </span>
+        <input class="sp-input" id="sp-username" placeholder="Identifiant / Email" />
+        <input class="sp-input" id="sp-password" type="password" placeholder="Mot de passe" />
+        <button class="btn btn-sm" id="sp-toggle-vis" title="Afficher/Masquer">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+        <button class="btn btn-primary btn-sm" id="sp-save">Enregistrer</button>
+        <button class="btn btn-sm" id="sp-never">Jamais</button>
+        <button class="icon-btn" id="sp-dismiss" title="Fermer" style="width:26px;height:26px;">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- 7. FIND-IN-PAGE BAR (Ctrl+F) -->
+      <div id="find-bar" class="hidden">
+        <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="find-input" type="text" placeholder="Rechercher dans la page..." />
+        <button class="btn btn-sm" id="find-prev" title="Précédent">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+        </button>
+        <button class="btn btn-sm" id="find-next" title="Suivant (Entrée)">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <button class="icon-btn" id="find-close" title="Fermer (Échap)" style="width:26px;height:26px;">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- MAIN VIEWPORT + SIDE PANEL -->
+    <div id="main-body">
+      <div id="web-placeholder" class="hidden"></div>
+      <main id="internal-viewport"></main>
+
+      <!-- FLAGSHIP SMART MENU & SIDE PANEL -->
+      <aside id="side-panel" class="hidden">
+        <div class="sp-header">
+          <h3 id="sp-panel-title">Menu</h3>
+          <button class="icon-btn" id="sp-close" title="Fermer">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="sp-tabs">
+          <button class="sp-tab-btn" data-panel="menu" title="Menu principal">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+          </button>
+          <button class="sp-tab-btn" data-panel="passwords" title="Mots de passe">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          </button>
+          <button class="sp-tab-btn" data-panel="extensions" title="Extensions">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+          </button>
+          <button class="sp-tab-btn" data-panel="downloads" title="Téléchargements">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </button>
+          <button class="sp-tab-btn" data-panel="bookmarks" title="Favoris">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          </button>
+          <button class="sp-tab-btn" data-panel="notes" title="Notes rapides">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          </button>
+        </div>
+        <div id="side-panel-content"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-box" id="modal-content"></div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast"></div>
+
+  <script>window.__FERRUM_BOOT_STATE__ = /*__FERRUM_BOOT_STATE__*/;</script>
+  <script>/*__FERRUM_JS__*/</script>
+</body>
+</html>
