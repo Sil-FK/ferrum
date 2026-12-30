@@ -574,6 +574,7 @@ enum BrowserEvent {
         speed_bps: u64,
     },
     UpdateDownloadFinished(Result<(PathBuf, bool), String>),
+    PeriodicUpdateCheck,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -690,6 +691,7 @@ struct BrowserState {
     detected_browsers: Vec<importer::DetectedBrowser>,
     window_hub: Option<window_hub::WindowHub>,
     update_state: updater::UpdateState,
+    last_update_check: Option<Instant>,
     tab_drag_active: bool,
     was_minimized: bool,
     web_context: WebContext,
@@ -783,6 +785,7 @@ impl BrowserState {
             detected_browsers: Vec::new(),
             window_hub: None,
             update_state: updater::UpdateState::default(),
+            last_update_check: None,
             tab_drag_active: false,
             web_context,
             incognito_context: None,
@@ -889,6 +892,7 @@ impl BrowserState {
         }
         self.update_state.status = "checking".to_string();
         self.update_state.error.clear();
+        self.last_update_check = Some(Instant::now());
         let p = proxy.clone();
         std::thread::spawn(move || {
             let result = updater::check_latest_release();
@@ -2865,6 +2869,13 @@ fn main() {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(4500));
         let _ = p_failsafe.send_event(BrowserEvent::PostStartupOptimize);
+        // Periodic background GitHub update check every 30 minutes (0% CPU while sleeping!)
+        loop {
+            std::thread::sleep(Duration::from_secs(1800));
+            if p_failsafe.send_event(BrowserEvent::PeriodicUpdateCheck).is_err() {
+                break;
+            }
+        }
     });
     let _startup_launch = launch;
 
@@ -3733,6 +3744,15 @@ fn main() {
                         }
                         set_process_eco_mode(false);
                         let _ = chrome_webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                        // Re-check GitHub Releases on wake from standby if last check was > 5 min ago
+                        if state.config.auto_check_updates
+                            && state
+                                .last_update_check
+                                .map(|t| t.elapsed() >= Duration::from_secs(300))
+                                .unwrap_or(true)
+                        {
+                            state.spawn_update_check(&proxy, false);
+                        }
 
                         if welcome {
                             state.navigate_active_tab(&window, &proxy, "ferrum://welcome");
@@ -3900,6 +3920,12 @@ fn main() {
                     prune_udf_bloat_async(ProfileStore::webview_dir_for(&state.active_profile_id));
                     // Silent zero-cold-boot-cost GitHub update check (runs 4.5s after launch!)
                     if state.config.auto_check_updates {
+                        state.spawn_update_check(&proxy, false);
+                    }
+                }
+
+                BrowserEvent::PeriodicUpdateCheck => {
+                    if !state.in_standby && state.config.auto_check_updates {
                         state.spawn_update_check(&proxy, false);
                     }
                 }

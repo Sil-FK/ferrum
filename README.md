@@ -20,7 +20,7 @@
 ## ⬇️ Télécharger Ferrum (Windows 10 / 11 x64)
 
 - **Installateur Windows (`.exe` recommandé)** : [Télécharger la dernière version (`Ferrum-Setup`)](https://github.com/Sil-FK/ferrum/releases/latest)
-- **Lien direct `v2.1.2`** : [Ferrum-Setup-v2.1.2-Windows-x64.exe](https://github.com/Sil-FK/ferrum/releases/download/v2.1.2/Ferrum-Setup-v2.1.2-Windows-x64.exe) • [Version Portable `.zip`](https://github.com/Sil-FK/ferrum/releases/download/v2.1.2/Ferrum-v2.1.2-Windows-x64-Portable.zip) • [SHA256SUMS.txt](https://github.com/Sil-FK/ferrum/releases/download/v2.1.2/SHA256SUMS.txt)
+- **Lien direct `v2.1.3`** : [Ferrum-Setup-v2.1.3-Windows-x64.exe](https://github.com/Sil-FK/ferrum/releases/download/v2.1.3/Ferrum-Setup-v2.1.3-Windows-x64.exe) • [Version Portable `.zip`](https://github.com/Sil-FK/ferrum/releases/download/v2.1.3/Ferrum-v2.1.3-Windows-x64-Portable.zip) • [SHA256SUMS.txt](https://github.com/Sil-FK/ferrum/releases/download/v2.1.3/SHA256SUMS.txt)
 
 > **Mises à jour automatiques intégrées** : Ferrum vérifie automatiquement les nouvelles releases sur `github.com/Sil-FK/ferrum`, affiche une notification en haut du navigateur et installe la mise à jour en **1 clic** (vérifiée par SHA-256) avec redémarrage automatique.
 

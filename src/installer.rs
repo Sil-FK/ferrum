@@ -361,12 +361,17 @@ fn run_silent_update(args: &[String]) {
         let _ = write_file_with_retry(&dll_path, WEBVIEW2_DLL_BYTES);
         let _ = write_file_with_retry(&ico_path, FERRUM_ICO_BYTES);
 
-        // Also update the standard installed location if different and already installed there
-        let std_dir = default_install_dir();
-        if std_dir != target_dir && std_dir.join("ferrum-browser.exe").exists() {
-            let _ = write_file_with_retry(&std_dir.join("ferrum-browser.exe"), FERRUM_EXE_BYTES);
-            let _ = write_file_with_retry(&std_dir.join("WebView2Loader.dll"), WEBVIEW2_DLL_BYTES);
-            let _ = write_file_with_retry(&std_dir.join("ferrum-icon.ico"), FERRUM_ICO_BYTES);
+        // Also update the standard installed location & Desktop mirror if already present there
+        let mut extra_dirs = vec![default_install_dir()];
+        if let Some(desk) = dirs::desktop_dir() {
+            extra_dirs.push(desk.join("Ferrum Browser"));
+        }
+        for extra in extra_dirs {
+            if extra != target_dir && extra.join("ferrum-browser.exe").exists() {
+                let _ = write_file_with_retry(&extra.join("ferrum-browser.exe"), FERRUM_EXE_BYTES);
+                let _ = write_file_with_retry(&extra.join("WebView2Loader.dll"), WEBVIEW2_DLL_BYTES);
+                let _ = write_file_with_retry(&extra.join("ferrum-icon.ico"), FERRUM_ICO_BYTES);
+            }
         }
 
         // Keep Windows "Installed Apps" version metadata in sync
