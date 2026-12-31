@@ -989,12 +989,19 @@ impl ExtensionManager {
         true
     }
 
-    /// Returns true if the active folder on disk is intact AND patched with `ferrum-chrome-shim.js`.
+    /// Returns true if the active folder on disk is intact AND patched with the current `SHIM_VERSION`.
     pub fn is_active_folder_healthy(&self, id: &str) -> bool {
         let dst = self.active_folder_for(id);
         Self::verify_unpacked_extension_integrity(&dst)
-            && dst.join("ferrum-chrome-shim.js").exists()
             && !dst.join("__ferrum_chrome_shim.js").exists()
+            && Self::has_current_shim_version(&dst)
+    }
+
+    fn has_current_shim_version(folder: &Path) -> bool {
+        let marker = format!("FERRUM_SHIM_VERSION: {}", crate::ext_bridge::SHIM_VERSION);
+        fs::read_to_string(folder.join("ferrum-chrome-shim.js"))
+            .map(|s| s.lines().next().map(|l| l.contains(&marker)).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Safely copies an extension into a brand-new unlocked runtime generation folder inside
@@ -1013,10 +1020,13 @@ impl ExtensionManager {
         if !force_fresh && self.is_active_folder_healthy(id) {
             return Some(self.active_folder_for(id));
         }
-        // If canonical active folder exists & passes integrity check but only lacks the shim,
-        // patch ferrum-chrome-shim.js in-place so existing WebView2 registrations stay 100% patched!
+        // Only patch canonical active folder in-place if it ALREADY has the current shim version;
+        // otherwise rebuild cleanly from `ext.source_dir` so old manifest patches are never preserved!
         let canonical = self.active_folder_for(id);
-        if !force_fresh && Self::verify_unpacked_extension_integrity(&canonical) {
+        if !force_fresh
+            && Self::verify_unpacked_extension_integrity(&canonical)
+            && Self::has_current_shim_version(&canonical)
+        {
             let shim = bridge.build_shim_js(&ext.id);
             patch_active_extension_folder(&canonical, &shim);
             if self.is_active_folder_healthy(id) {
@@ -1186,6 +1196,12 @@ impl ExtensionManager {
             }
         }
         self.sync_active_dir();
+        let active_ids: Vec<String> = self
+            .extensions
+            .iter()
+            .filter(|e| !e.builtin && e.enabled)
+            .map(|e| e.id.clone())
+            .collect();
         let mut active_sigs: Vec<String> = self
             .extensions
             .iter()
@@ -1193,10 +1209,11 @@ impl ExtensionManager {
             .map(|e| format!("{}@{}", e.id, e.version))
             .collect();
         active_sigs.sort_unstable();
+        let tokens_fp = bridge.tokens_fingerprint(&active_ids);
         let expected_sig = format!(
             "{}:{}:{}:{}",
             bridge.port,
-            bridge.token,
+            tokens_fp,
             crate::ext_bridge::SHIM_VERSION,
             active_sigs.join(",")
         );
@@ -1232,7 +1249,10 @@ impl ExtensionManager {
             .collect();
         for eid in ids_to_process {
             let dst = self.active_folder_for(&eid);
-            let must_rebuild = self.freshly_rebuilt_ids.iter().any(|x| x == &eid)
+            // Whenever signature/SHIM_VERSION changed (or integrity is broken), cleanly rebuild from
+            // the untouched original source in `extensions_store/` so old manifest patches never stick!
+            let must_rebuild = !sig_matches
+                || self.freshly_rebuilt_ids.iter().any(|x| x == &eid)
                 || dst.join("__ferrum_chrome_shim.js").exists()
                 || !Self::verify_unpacked_extension_integrity(&dst);
             if must_rebuild {
@@ -1787,6 +1807,28 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
     let shim_path = folder.join("ferrum-chrome-shim.js");
     let _ = fs::write(&shim_path, shim_js);
 
+    // Stage hidden MV3 Service Worker wake-up relay page (CSP-compliant external script,
+    // strictly excluded from web_accessible_resources!)
+    let relay_html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=\"/ferrum-relay.js\"></script></head><body></body></html>\n";
+    let relay_js = r##"(function () {
+  function dispatchFromHash() {
+    try {
+      const raw = (window.location.hash || '').replace(/^#/, '');
+      if (!raw) return;
+      const msg = JSON.parse(decodeURIComponent(raw));
+      if (!msg || msg.__ferrum_internal_relay !== true) return;
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        chrome.runtime.sendMessage(msg, function () { void chrome.runtime.lastError; });
+      }
+    } catch (_) {}
+  }
+  window.addEventListener('hashchange', dispatchFromHash);
+  dispatchFromHash();
+})();
+"##;
+    let _ = fs::write(folder.join("ferrum-relay.html"), relay_html);
+    let _ = fs::write(folder.join("ferrum-relay.js"), relay_js);
+
     let manifest_path = folder.join("manifest.json");
     let Ok(raw_manifest) = fs::read_to_string(&manifest_path) else {
         return;
@@ -1795,36 +1837,20 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
         return;
     };
 
-    // 1. Grant loopback + full HTTP/HTTPS host permissions (promoting optional_host_permissions!)
-    //    and strip Firefox-only manifest keys (`browser_specific_settings` / `applications`) so
-    //    cross-browser Chrome & Firefox WebExtensions load cleanly in Chromium WebView2!
+    // 1. Grant ONLY the loopback bridge origin (`http://127.0.0.1/*`) — NEVER inject broad
+    //    `http://*/*` or `https://*/*` permissions and NEVER auto-promote `optional_host_permissions`!
     let mv = mf.get("manifest_version").and_then(|v| v.as_u64()).unwrap_or(3);
     let perm_key = if mv >= 3 { "host_permissions" } else { "permissions" };
     if let Some(obj) = mf.as_object_mut() {
         obj.remove("browser_specific_settings");
         obj.remove("applications");
-        let mut extra_hosts: Vec<String> = vec![
-            "http://127.0.0.1/*".to_string(),
-            "http://*/*".to_string(),
-            "https://*/*".to_string(),
-        ];
-        if let Some(opt_hosts) = obj.get("optional_host_permissions").and_then(|v| v.as_array()) {
-            for h in opt_hosts {
-                if let Some(s) = h.as_str() {
-                    if !extra_hosts.iter().any(|x| x == s) {
-                        extra_hosts.push(s.to_string());
-                    }
-                }
-            }
-        }
+        let bridge_host = "http://127.0.0.1/*";
         let arr = obj
             .entry(perm_key.to_string())
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         if let Some(list) = arr.as_array_mut() {
-            for host in extra_hosts {
-                if !list.iter().any(|v| v.as_str() == Some(host.as_str())) {
-                    list.push(serde_json::Value::String(host));
-                }
+            if !list.iter().any(|v| v.as_str() == Some(bridge_host)) {
+                list.push(serde_json::Value::String(bridge_host.to_string()));
             }
         }
         // For action.onClicked extensions without a default_popup or static content_scripts (e.g. Widilo!),
@@ -1864,6 +1890,7 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
             );
         }
     }
+    sanitize_web_accessible_resources(folder, &mut mf);
     if let Ok(patched_mf) = serde_json::to_string_pretty(&mf) {
         let _ = fs::write(&manifest_path, patched_mf);
     }
@@ -1943,6 +1970,169 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
     }
 }
 
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns true if a `web_accessible_resources` pattern would expose any Ferrum internal
+/// extension file (`ferrum-chrome-shim.js`, `ferrum-relay.html`, `ferrum-relay.js`) to websites.
+fn war_pattern_matches_shim(raw_pat: &str) -> bool {
+    let clean = raw_pat
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    let collapsed = clean.replace("**/", "*");
+    for internal in [
+        "ferrum-chrome-shim.js",
+        "ferrum-relay.html",
+        "ferrum-relay.js",
+    ] {
+        if simple_glob_match(&clean, internal) || simple_glob_match(&collapsed, internal) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replaces any overly broad `web_accessible_resources` pattern that matches `ferrum-chrome-shim.js`
+/// with explicit sibling files/subdirectories so legitimate extension resources remain accessible
+/// while `ferrum-chrome-shim.js` (and `manifest.json`) can NEVER be fetched by websites!
+fn expand_safe_war_pattern(folder: &Path, raw_pat: &str) -> Vec<String> {
+    let clean = raw_pat
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    if !clean.contains('*') && !clean.contains('?') {
+        // Explicit reference to ferrum-chrome-shim.js -> drop completely.
+        return Vec::new();
+    }
+    let pat_lower = clean.to_ascii_lowercase().replace("**/", "*");
+    let suffix = pat_lower
+        .rsplit_once('*')
+        .map(|(_, s)| s)
+        .filter(|s| !s.is_empty() && !s.contains('/'));
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return out;
+    };
+    let mut names: Vec<(String, bool)> = entries
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            (name, is_dir)
+        })
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, is_dir) in names {
+        let lower = name.to_ascii_lowercase();
+        if lower == "ferrum-chrome-shim.js"
+            || lower == "__ferrum_chrome_shim.js"
+            || lower == "ferrum-relay.html"
+            || lower == "ferrum-relay.js"
+            || lower == "manifest.json"
+            || lower == "_metadata"
+        {
+            continue;
+        }
+        if is_dir {
+            let sub = match suffix {
+                Some(sfx) => format!("{}/*{}", name, sfx),
+                None => format!("{}/*", name),
+            };
+            out.push(sub);
+        } else if simple_glob_match(&pat_lower, &lower) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn sanitize_war_resource_list(folder: &Path, arr: &mut Vec<serde_json::Value>) {
+    let needs_fix = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(war_pattern_matches_shim);
+    if !needs_fix {
+        return;
+    }
+    let mut rebuilt: Vec<serde_json::Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in arr.iter() {
+        let Some(pat) = item.as_str() else {
+            rebuilt.push(item.clone());
+            continue;
+        };
+        if war_pattern_matches_shim(pat) {
+            for safe in expand_safe_war_pattern(folder, pat) {
+                if !war_pattern_matches_shim(&safe) && seen.insert(safe.clone()) {
+                    rebuilt.push(serde_json::Value::String(safe));
+                }
+            }
+        } else if seen.insert(pat.to_string()) {
+            rebuilt.push(serde_json::Value::String(pat.to_string()));
+        }
+    }
+    *arr = rebuilt;
+}
+
+/// Ensures `web_accessible_resources` (both MV2 string arrays and MV3 object arrays)
+/// never exposes `ferrum-chrome-shim.js` to web origins.
+fn sanitize_web_accessible_resources(folder: &Path, mf: &mut serde_json::Value) {
+    let Some(war) = mf.get_mut("web_accessible_resources") else {
+        return;
+    };
+    match war {
+        serde_json::Value::Array(items) => {
+            let is_mv2_strings = items.iter().all(|v| v.is_string());
+            if is_mv2_strings {
+                sanitize_war_resource_list(folder, items);
+            } else {
+                for entry in items.iter_mut() {
+                    if let Some(res_arr) = entry.get_mut("resources").and_then(|r| r.as_array_mut())
+                    {
+                        sanitize_war_resource_list(folder, res_arr);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(res_arr) = obj.get_mut("resources").and_then(|r| r.as_array_mut()) {
+                sanitize_war_resource_list(folder, res_arr);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,6 +2187,142 @@ mod tests {
         )
         .unwrap();
         assert!(ExtensionManager::verify_unpacked_extension_integrity(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sanitize_web_accessible_resources_blocks_shim_exposure() {
+        assert!(war_pattern_matches_shim("*"));
+        assert!(war_pattern_matches_shim("/*"));
+        assert!(war_pattern_matches_shim("*.js"));
+        assert!(war_pattern_matches_shim("**/*.js"));
+        assert!(war_pattern_matches_shim("ferrum-chrome-shim.js"));
+        assert!(war_pattern_matches_shim("/ferrum-chrome-shim.js"));
+        assert!(war_pattern_matches_shim("ferrum-relay.html"));
+        assert!(war_pattern_matches_shim("ferrum-relay.js"));
+        assert!(war_pattern_matches_shim("*.html"));
+        assert!(!war_pattern_matches_shim("images/*"));
+        assert!(!war_pattern_matches_shim("web_accessible_resources/noop.js"));
+        assert!(!war_pattern_matches_shim("/strictblock.html"));
+
+        let tmp = std::env::temp_dir().join(format!("ferrum_war_sec_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(tmp.join("assets"));
+        fs::write(tmp.join("ferrum-chrome-shim.js"), "// secret").unwrap();
+        fs::write(tmp.join("manifest.json"), "{}").unwrap();
+        fs::write(tmp.join("content.js"), "// ok").unwrap();
+        fs::write(tmp.join("style.css"), "body{}").unwrap();
+
+        // MV3 wildcard `["*.js"]` -> expands to `content.js` + `assets/*.js`, NEVER `ferrum-chrome-shim.js`
+        let mut mf_mv3 = serde_json::json!({
+            "manifest_version": 3,
+            "web_accessible_resources": [{
+                "matches": ["<all_urls>"],
+                "resources": ["*.js", "/ferrum-chrome-shim.js"]
+            }]
+        });
+        sanitize_web_accessible_resources(&tmp, &mut mf_mv3);
+        let res: Vec<&str> = mf_mv3["web_accessible_resources"][0]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(res.contains(&"content.js"));
+        assert!(res.contains(&"assets/*.js"));
+        assert!(!res.iter().any(|p| war_pattern_matches_shim(p)));
+        assert!(!res.contains(&"manifest.json"));
+
+        // MV2 wildcard `["*"]` -> expands safely without shim or manifest.json
+        let mut mf_mv2 = serde_json::json!({
+            "manifest_version": 2,
+            "web_accessible_resources": ["*"]
+        });
+        sanitize_web_accessible_resources(&tmp, &mut mf_mv2);
+        let res2: Vec<&str> = mf_mv2["web_accessible_resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(res2.contains(&"content.js"));
+        assert!(res2.contains(&"style.css"));
+        assert!(res2.contains(&"assets/*"));
+        assert!(!res2.iter().any(|p| war_pattern_matches_shim(p)));
+        assert!(!res2.contains(&"manifest.json"));
+
+        // Verify patch_active_extension_folder writes the new shim and sanitizes manifest.json on disk
+        fs::write(
+            tmp.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Demo","version":"1.0","web_accessible_resources":[{"matches":["<all_urls>"],"resources":["*.js"]}]}"#,
+        )
+        .unwrap();
+        let fake_shim = "/* v12 */\n(function(G){const __proto='';})();";
+        patch_active_extension_folder(&tmp, fake_shim);
+        let written_shim = fs::read_to_string(tmp.join("ferrum-chrome-shim.js")).unwrap();
+        assert_eq!(written_shim, fake_shim);
+        let written_mf: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("manifest.json")).unwrap()).unwrap();
+        let disk_res: Vec<&str> = written_mf["web_accessible_resources"][0]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(disk_res.contains(&"content.js"));
+        assert!(!disk_res.iter().any(|p| war_pattern_matches_shim(p)));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_patch_manifest_adds_only_loopback_and_preserves_optional_hosts() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_perm_min_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "MinimalPermExt",
+                "version": "1.0",
+                "permissions": ["tabs", "storage"],
+                "optional_host_permissions": ["http://*/*", "https://*/*", "https://example.org/*"]
+            }"#,
+        )
+        .unwrap();
+
+        patch_active_extension_folder(&tmp, "/* shim */");
+        let mf: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("manifest.json")).unwrap()).unwrap();
+        let hosts: Vec<&str> = mf["host_permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(hosts, vec!["http://127.0.0.1/*"]);
+        assert!(!hosts.contains(&"http://*/*"));
+        assert!(!hosts.contains(&"https://*/*"));
+        assert!(!hosts.contains(&"https://example.org/*"));
+        let opt_hosts: Vec<&str> = mf["optional_host_permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            opt_hosts,
+            vec!["http://*/*", "https://*/*", "https://example.org/*"]
+        );
+
+        // Verify stale shim version detection triggers clean rebuild
+        assert!(!ExtensionManager::has_current_shim_version(&tmp));
+        let fresh_shim = format!(
+            "/* Ferrum Native Chrome Extension API Bridge (FERRUM_SHIM_VERSION: {}) */\n(function(){{}})();",
+            crate::ext_bridge::SHIM_VERSION
+        );
+        patch_active_extension_folder(&tmp, &fresh_shim);
+        assert!(ExtensionManager::has_current_shim_version(&tmp));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

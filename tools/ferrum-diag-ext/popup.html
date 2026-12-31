@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Ferrum API Diagnostic</title>
+  <style>
+    body { font-family: "Segoe UI", system-ui, sans-serif; width: 460px; margin: 0; padding: 12px; background: #0f172a; color: #e2e8f0; font-size: 12px; }
+    h1 { font-size: 14px; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+    button:hover { background: #1d4ed8; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid #1e293b; vertical-align: top; }
+    .ok { color: #4ade80; font-weight: 600; }
+    .err { color: #f87171; font-weight: 600; }
+    .mono { font-family: Consolas, monospace; font-size: 11px; word-break: break-word; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Ferrum MV3 API Diagnostic</span>
+    <button id="btn-run">Relancer</button>
+  </h1>
+  <div id="summary" class="mono">Exécution des tests en cours...</div>
+  <table>
+    <thead><tr><th>API</th><th>Statut</th><th>Résultat réel</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <script src="popup.js"></script>
+</body>
+</html>

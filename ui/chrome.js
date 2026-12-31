@@ -534,7 +534,7 @@
     active_profile: null,
     favicon_cache: {},
     update: {
-      current_version: '2.2.2',
+      current_version: '2.3.0',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -3657,7 +3657,7 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
-    const curVer = (state.update && state.update.current_version) || '2.2.2';
+    const curVer = (state.update && state.update.current_version) || '2.3.0';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">

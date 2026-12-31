@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Ferrum Extension API Diagnostic",
+  "version": "1.0.0",
+  "description": "Extension MV3 de diagnostic réel des API chrome.* dans Ferrum / WebView2.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "scripting",
+    "alarms",
+    "notifications",
+    "contextMenus",
+    "bookmarks",
+    "history",
+    "downloads",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "https://example.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Ferrum API Diagnostic",
+    "default_popup": "popup.html"
+  }
+}

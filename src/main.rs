@@ -65,8 +65,34 @@ use wry::{
 //   and MV3 Service Worker fetch() calls work 100% identically to Google Chrome!
 const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-default-apps --disable-client-side-phishing-detection --safebrowsing-disable-download-protection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
 
+const BASE_BROWSER_ARGS_NO_MEM_LIMITS: &str = "--no-first-run --no-default-browser-check --disable-default-apps --disable-client-side-phishing-detection --safebrowsing-disable-download-protection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
+
 fn browser_args() -> &'static str {
-    BASE_BROWSER_ARGS
+    if std::env::var("FERRUM_NO_MEM_LIMITS").ok().as_deref() == Some("1") {
+        BASE_BROWSER_ARGS_NO_MEM_LIMITS
+    } else {
+        BASE_BROWSER_ARGS
+    }
+}
+
+/// Extracts the extension host/runtime_id from a `chrome-extension://<host>/...` or
+/// `extension://<host>/...` URL; returns `None` for any non-extension URL.
+fn extract_extension_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("chrome-extension://") {
+        &trimmed["chrome-extension://".len()..]
+    } else if lower.starts_with("extension://") {
+        &trimmed["extension://".len()..]
+    } else {
+        return None;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 /// Cleans non-essential WebView2 crashpad/telemetry/diagnostic logs lazily in background
@@ -571,6 +597,8 @@ enum BrowserEvent {
     UpdateDownloadFinished(Result<(PathBuf, bool), String>),
     PeriodicUpdateCheck,
     FaviconCached(String, String),
+    TabCdpTargetId(u64, String),
+    SleepRelayWebView,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -607,6 +635,7 @@ struct Tab {
     prev_web_url: Option<String>,
     prev_web_title: Option<String>,
     forward_internal_url: Option<String>,
+    cdp_target_id: String,
     webview: Option<WebView>,
 }
 
@@ -670,6 +699,7 @@ struct BrowserState {
     in_standby: bool,
     extensions_dirty: bool,
     popup_webview: Option<WebView>,
+    relay_webview: Option<WebView>,
     popup_ext_id: Option<String>,
     popup_rect_override: Option<(f64, f64, f64, f64)>,
     popup_anchor: Option<(f64, f64)>,
@@ -789,6 +819,7 @@ impl BrowserState {
             in_standby: false,
             extensions_dirty: false,
             popup_webview: None,
+            relay_webview: None,
             popup_ext_id: None,
             popup_rect_override: None,
             popup_anchor: None,
@@ -868,6 +899,7 @@ impl BrowserState {
                 prev_web_url: None,
                 prev_web_title: None,
                 forward_internal_url: None,
+                cdp_target_id: String::new(),
                 webview: None,
             });
             self.active_tab_id = id;
@@ -1211,6 +1243,68 @@ impl BrowserState {
         self.popup_anchor = None;
         self.popup_floating = false;
         self.popup_opened_at = None;
+    }
+
+    /// Wakes a dormant MV3 Service Worker via a hidden 1x1 extension relay WebView loading
+    /// `extension://<runtime_id>/ferrum-relay.html#<payload>`, which calls `chrome.runtime.sendMessage`
+    /// natively inside Chromium (starting the sleeping worker even after >30s idle!).
+    fn wake_extension_sw_via_relay(
+        &mut self,
+        window: &Window,
+        proxy: &EventLoopProxy<BrowserEvent>,
+        runtime_id: &str,
+        seq: u64,
+        tab: &BridgeTab,
+    ) {
+        if runtime_id.trim().is_empty() {
+            return;
+        }
+        let payload = json!({
+            "__ferrum_internal_relay": true,
+            "kind": "action_clicked",
+            "seq": seq,
+            "tab": tab,
+        });
+        let Ok(payload_str) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let mut encoded = String::with_capacity(payload_str.len() * 2);
+        for &b in payload_str.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{:02X}", b));
+            }
+        }
+        let relay_url = format!("extension://{}/ferrum-relay.html#{}", runtime_id, encoded);
+
+        if let Some(ref rwv) = self.relay_webview {
+            let _ = rwv.set_memory_usage_level(MemoryUsageLevel::Normal);
+            let _ = rwv.load_url(&relay_url);
+        } else {
+            let bounds = Rect {
+                position: Position::Logical(WryLogicalPosition::new(-20.0, -20.0)),
+                size: Size::Logical(WryLogicalSize::new(2.0, 2.0)),
+            };
+            let wv = WebViewBuilder::with_web_context(&mut self.web_context)
+                .with_additional_browser_args(browser_args())
+                .with_browser_extensions_enabled(true)
+                .with_bounds(bounds)
+                .with_url(&relay_url)
+                .with_devtools(false)
+                .build_as_child(window)
+                .ok();
+            if let Some(ref w) = wv {
+                let _ = w.set_visible(false);
+            }
+            self.relay_webview = wv;
+        }
+
+        let p_sleep = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            let _ = p_sleep.send_event(BrowserEvent::SleepRelayWebView);
+        });
     }
 
     fn tab_search_geometry(&self, window: &Window) -> (PhysicalPosition<i32>, LogicalSize<f64>) {
@@ -1644,12 +1738,33 @@ impl BrowserState {
         );
         let p_ipc = proxy.clone();
         let p_newwin = proxy.clone();
+        let p_nav = proxy.clone();
         let active_tid = self.active_tab_id;
+        let allowed_ext_host = extract_extension_host(&popup_url);
         let wv = WebViewBuilder::with_web_context(&mut self.web_context)
             .with_additional_browser_args(browser_args())
             .with_browser_extensions_enabled(true)
             .with_bounds(bounds)
             .with_initialization_script(&init_shim)
+            .with_navigation_handler(move |nav_url| {
+                // Strictly lock popup main-frame navigation to this extension's own pages.
+                // Any external http(s) link opens cleanly in a Ferrum tab instead!
+                let nav_host = extract_extension_host(&nav_url);
+                let is_allowed_ext_page = match (&allowed_ext_host, &nav_host) {
+                    (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if is_allowed_ext_page {
+                    return true;
+                }
+                let lower = nav_url.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let _ = p_nav.send_event(BrowserEvent::TabNewWindow(active_tid, nav_url));
+                    let _ = p_nav.send_event(BrowserEvent::CloseExtensionPopup);
+                }
+                false
+            })
             .with_new_window_req_handler(move |req_url| {
                 // NEVER allow an external Edge window to pop out of an extension popup!
                 // Open dashboard / options / links cleanly inside a new Ferrum tab!
@@ -1950,6 +2065,7 @@ impl BrowserState {
             prev_web_url: None,
             prev_web_title: None,
             forward_internal_url: None,
+            cdp_target_id: String::new(),
             webview: None,
         };
 
@@ -1986,8 +2102,21 @@ impl BrowserState {
             &ui_lang,
         );
         let mut ext_script = self.extensions.build_injection_script();
-        if url.starts_with("chrome-extension://") || url.starts_with("extension://") {
-            ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js("ext-tab"), ext_script);
+        if let Some(ext_host) = extract_extension_host(url) {
+            // Bind extension tab strictly to its real installed Ferrum extension ID & per-extension token.
+            if let Some(ext_id) = self
+                .extensions
+                .extensions
+                .iter()
+                .find(|e| {
+                    !e.builtin
+                        && !e.runtime_id.is_empty()
+                        && e.runtime_id.eq_ignore_ascii_case(&ext_host)
+                })
+                .map(|e| e.id.clone())
+            {
+                ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js(&ext_id), ext_script);
+            }
         }
 
         let p_ipc = proxy.clone();
@@ -2069,6 +2198,10 @@ impl BrowserState {
             let p_fs = proxy.clone();
             native_ext::attach_fullscreen_handler(w, move |is_fs| {
                 let _ = p_fs.send_event(BrowserEvent::TabFullscreenChanged(tab_id, is_fs));
+            });
+            let p_cdp = proxy.clone();
+            native_ext::query_cdp_target_id(w, move |target_id| {
+                let _ = p_cdp.send_event(BrowserEvent::TabCdpTargetId(tab_id, target_id));
             });
             let p_dl = proxy.clone();
             let dl_dir = Arc::clone(&dl_dir_ref);
@@ -2348,6 +2481,7 @@ impl BrowserState {
                     "complete".to_string()
                 },
                 fav_icon_url: String::new(),
+                cdp_target_id: t.cdp_target_id.clone(),
             })
             .collect();
         self.ext_bridge.update_tabs(bridge_tabs);
@@ -2504,6 +2638,7 @@ impl BrowserState {
                     "complete".to_string()
                 },
                 fav_icon_url: String::new(),
+                cdp_target_id: t.cdp_target_id.clone(),
             })
             .collect();
         self.ext_bridge.update_tabs(bridge_tabs);
@@ -4005,6 +4140,20 @@ fn main() {
                     }
                 }
 
+                BrowserEvent::TabCdpTargetId(tab_id, target_id) => {
+                    if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.cdp_target_id = target_id;
+                        state.push_tabs_fast(&chrome_webview);
+                    }
+                }
+
+                BrowserEvent::SleepRelayWebView => {
+                    if let Some(ref rwv) = state.relay_webview {
+                        let _ = rwv.load_url("about:blank");
+                        let _ = rwv.set_memory_usage_level(MemoryUsageLevel::Low);
+                    }
+                }
+
                 BrowserEvent::UpdateCheckResult { manual, result } => match result {
                     Ok(Some(info)) => {
                         let ver = info.version.clone();
@@ -4208,17 +4357,41 @@ fn main() {
                         state.sync_webview_bounds_and_visibility(&window, &chrome_webview);
                         state.push_state(&chrome_webview);
                     }
-                    ExtBridgeCmd::CreateTab { url, active } => {
+                    ExtBridgeCmd::CreateTab { url, active, reply } => {
                         let prev_active = state.active_tab_id;
                         if active && state.popup_floating && state.popup_webview.is_some() {
                             state.close_extension_popup();
                         }
-                        state.create_tab(&window, &proxy, Some(url), false);
+                        let new_id = state.create_tab(&window, &proxy, Some(url), false);
                         if !active && prev_active != 0 {
                             state.switch_to_tab(&window, &proxy, prev_active);
                         }
                         state.sync_webview_bounds_and_visibility(&window, &chrome_webview);
                         state.push_state(&chrome_webview);
+                        let created = state
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.id == new_id)
+                            .map(|(idx, t)| BridgeTab {
+                                id: t.id,
+                                index: idx,
+                                window_id: 1,
+                                active: t.id == state.active_tab_id,
+                                highlighted: t.id == state.active_tab_id,
+                                pinned: t.is_pinned,
+                                incognito: t.is_incognito,
+                                url: t.url.clone(),
+                                title: t.title.clone(),
+                                status: if t.is_loading {
+                                    "loading".to_string()
+                                } else {
+                                    "complete".to_string()
+                                },
+                                fav_icon_url: String::new(),
+                                cdp_target_id: t.cdp_target_id.clone(),
+                            });
+                        let _ = reply.send(created);
                     }
                     ExtBridgeCmd::RemoveTabs { tab_ids } => {
                         let mut should_exit = false;
@@ -4236,12 +4409,40 @@ fn main() {
                         state.sync_webview_bounds_and_visibility(&window, &chrome_webview);
                         state.push_state(&chrome_webview);
                     }
-                    ExtBridgeCmd::ExecuteScript { tab_id, code } => {
+                    ExtBridgeCmd::ExecuteScript {
+                        tab_id,
+                        world_name,
+                        code,
+                        reply,
+                    } => {
                         let target_id = tab_id.unwrap_or(state.active_tab_id);
                         if let Some(tab) = state.tabs.iter().find(|t| t.id == target_id) {
                             if let Some(ref wv) = tab.webview {
-                                let _ = wv.evaluate_script(&code);
+                                #[cfg(target_os = "windows")]
+                                native_ext::execute_script_in_isolated_world(
+                                    wv,
+                                    &world_name,
+                                    &code,
+                                    move |res| {
+                                        let _ = reply.send(res);
+                                    },
+                                );
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    let _ = (wv, world_name, code);
+                                    let _ = reply.send(Err(
+                                        "CDP isolated world non supporté sur cette plateforme"
+                                            .to_string(),
+                                    ));
+                                }
+                            } else {
+                                let _ = reply.send(Err(
+                                    "Impossible d'exécuter un script sur une page interne Ferrum"
+                                        .to_string(),
+                                ));
                             }
+                        } else {
+                            let _ = reply.send(Err(format!("Onglet {} introuvable", target_id)));
                         }
                     }
                     ExtBridgeCmd::InsertCss { tab_id, css } => {
@@ -4252,20 +4453,6 @@ fn main() {
                                     let js = format!(
                                         "(function(){{ const s = document.createElement('style'); s.textContent = {}; (document.head || document.documentElement).appendChild(s); }})();",
                                         css_j
-                                    );
-                                    let _ = wv.evaluate_script(&js);
-                                }
-                            }
-                        }
-                    }
-                    ExtBridgeCmd::SendMessageToTab { tab_id, message } => {
-                        let target_id = tab_id.unwrap_or(state.active_tab_id);
-                        if let Some(tab) = state.tabs.iter().find(|t| t.id == target_id) {
-                            if let Some(ref wv) = tab.webview {
-                                if let Ok(mj) = serde_json::to_string(&message) {
-                                    let js = format!(
-                                        "window.dispatchEvent(new CustomEvent('ferrum-ext-message', {{ detail: {} }}));",
-                                        mj
                                     );
                                     let _ = wv.evaluate_script(&js);
                                 }
@@ -4376,6 +4563,376 @@ fn main() {
                             .arg(&dl_dir)
                             .creation_flags(CREATE_NO_WINDOW)
                             .spawn();
+                    }
+                    ExtBridgeCmd::DownloadsSearch {
+                        query,
+                        limit,
+                        reply,
+                    } => {
+                        let ql = query.trim().to_ascii_lowercase();
+                        let items: Vec<Value> = state
+                            .storage
+                            .downloads
+                            .iter()
+                            .filter(|d| {
+                                ql.is_empty()
+                                    || d.filename.to_ascii_lowercase().contains(&ql)
+                                    || d.url.to_ascii_lowercase().contains(&ql)
+                                    || d.path.to_ascii_lowercase().contains(&ql)
+                            })
+                            .take(limit)
+                            .enumerate()
+                            .map(|(idx, d)| {
+                                let chrome_state = match d.status.as_str() {
+                                    "completed" => "complete",
+                                    "downloading" | "paused" => "in_progress",
+                                    _ => "interrupted",
+                                };
+                                json!({
+                                    "id": idx + 1,
+                                    "ferrumId": d.id,
+                                    "url": d.url,
+                                    "filename": d.path,
+                                    "state": chrome_state,
+                                    "paused": d.status == "paused",
+                                    "canResume": d.can_resume,
+                                    "bytesReceived": d.bytes_received,
+                                    "totalBytes": d.total_bytes,
+                                    "startTime": d.started_at,
+                                    "endTime": d.finished_at,
+                                    "exists": std::path::Path::new(&d.path).exists(),
+                                })
+                            })
+                            .collect();
+                        let _ = reply.send(items);
+                    }
+                    ExtBridgeCmd::DownloadControl { action, id, reply } => {
+                        let target_id = if let Ok(num) = id.parse::<usize>() {
+                            num.checked_sub(1)
+                                .and_then(|i| state.storage.downloads.get(i))
+                                .map(|d| d.id.clone())
+                                .unwrap_or(id)
+                        } else {
+                            id
+                        };
+                        #[cfg(target_os = "windows")]
+                        let ok = match action.as_str() {
+                            "pause" => native_ext::pause_download(&target_id),
+                            "resume" => native_ext::resume_download(&target_id),
+                            "cancel" => {
+                                let c = native_ext::cancel_download(&target_id);
+                                if c {
+                                    state.storage.mark_download_canceled(&target_id);
+                                    state.push_state(&chrome_webview);
+                                }
+                                c
+                            }
+                            _ => false,
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let ok = false;
+                        if ok {
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = reply.send(Err(format!(
+                                "Téléchargement '{}' introuvable ou non contrôlable ({})",
+                                target_id, action
+                            )));
+                        }
+                    }
+                    ExtBridgeCmd::ShowNotification { title, message } => {
+                        let text = match (title.trim(), message.trim()) {
+                            ("", "") => "Notification d'extension".to_string(),
+                            (t, "") => t.to_string(),
+                            ("", m) => m.to_string(),
+                            (t, m) => format!("{} — {}", t, m),
+                        };
+                        state.push_toast(&chrome_webview, &text);
+                    }
+                    ExtBridgeCmd::BookmarksOp { op, params, reply } => {
+                        let to_node = |b: &storage::Bookmark, idx: usize| {
+                            json!({
+                                "id": b.id,
+                                "parentId": if b.on_bar { "1" } else { "2" },
+                                "index": idx,
+                                "title": b.title,
+                                "url": b.url,
+                            })
+                        };
+                        let res: Result<Value, String> = match op.as_str() {
+                            "getTree" | "getSubTree" => {
+                                let bar: Vec<Value> = state
+                                    .storage
+                                    .bookmarks
+                                    .iter()
+                                    .filter(|b| b.on_bar)
+                                    .enumerate()
+                                    .map(|(i, b)| to_node(b, i))
+                                    .collect();
+                                let other: Vec<Value> = state
+                                    .storage
+                                    .bookmarks
+                                    .iter()
+                                    .filter(|b| !b.on_bar)
+                                    .enumerate()
+                                    .map(|(i, b)| to_node(b, i))
+                                    .collect();
+                                let root = json!({
+                                    "id": "0",
+                                    "title": "",
+                                    "children": [
+                                        { "id": "1", "parentId": "0", "index": 0, "title": "Barre de favoris", "children": bar },
+                                        { "id": "2", "parentId": "0", "index": 1, "title": "Autres favoris", "children": other }
+                                    ]
+                                });
+                                let want_id = params.get("id").and_then(|v| v.as_str()).unwrap_or("0");
+                                if op == "getSubTree" && want_id == "1" {
+                                    Ok(json!([root["children"][0]]))
+                                } else if op == "getSubTree" && want_id == "2" {
+                                    Ok(json!([root["children"][1]]))
+                                } else {
+                                    Ok(json!([root]))
+                                }
+                            }
+                            "get" => {
+                                let ids: Vec<String> = params
+                                    .get("ids")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let found: Vec<Value> = state
+                                    .storage
+                                    .bookmarks
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, b)| ids.iter().any(|id| id == &b.id))
+                                    .map(|(i, b)| to_node(b, i))
+                                    .collect();
+                                Ok(json!(found))
+                            }
+                            "getChildren" => {
+                                let pid = params.get("id").and_then(|v| v.as_str()).unwrap_or("0");
+                                let items: Vec<Value> = match pid {
+                                    "0" => vec![
+                                        json!({ "id": "1", "parentId": "0", "index": 0, "title": "Barre de favoris" }),
+                                        json!({ "id": "2", "parentId": "0", "index": 1, "title": "Autres favoris" }),
+                                    ],
+                                    "1" => state
+                                        .storage
+                                        .bookmarks
+                                        .iter()
+                                        .filter(|b| b.on_bar)
+                                        .enumerate()
+                                        .map(|(i, b)| to_node(b, i))
+                                        .collect(),
+                                    "2" => state
+                                        .storage
+                                        .bookmarks
+                                        .iter()
+                                        .filter(|b| !b.on_bar)
+                                        .enumerate()
+                                        .map(|(i, b)| to_node(b, i))
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                Ok(json!(items))
+                            }
+                            "getRecent" => {
+                                let n = params.get("count").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                                let items: Vec<Value> = state
+                                    .storage
+                                    .bookmarks
+                                    .iter()
+                                    .rev()
+                                    .take(n)
+                                    .enumerate()
+                                    .map(|(i, b)| to_node(b, i))
+                                    .collect();
+                                Ok(json!(items))
+                            }
+                            "search" => {
+                                let q = params
+                                    .get("query")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let url_f = params
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let title_f = params
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let items: Vec<Value> = state
+                                    .storage
+                                    .bookmarks
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, b)| {
+                                        let m_q = q.is_empty()
+                                            || b.title.to_ascii_lowercase().contains(&q)
+                                            || b.url.to_ascii_lowercase().contains(&q);
+                                        let m_u = url_f.is_empty()
+                                            || b.url.to_ascii_lowercase() == url_f;
+                                        let m_t = title_f.is_empty()
+                                            || b.title.to_ascii_lowercase() == title_f;
+                                        m_q && m_u && m_t
+                                    })
+                                    .map(|(i, b)| to_node(b, i))
+                                    .collect();
+                                Ok(json!(items))
+                            }
+                            "create" => {
+                                let title = params
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Favori")
+                                    .to_string();
+                                let url = params
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if url.is_empty() {
+                                    Err("Ferrum: bookmarks.create nécessite une URL".to_string())
+                                } else {
+                                    let on_bar = params
+                                        .get("parentId")
+                                        .and_then(|v| v.as_str())
+                                        .map(|p| p != "2")
+                                        .unwrap_or(true);
+                                    state.storage.add_bookmark(title, url, String::new(), on_bar);
+                                    state.push_state(&chrome_webview);
+                                    let created = state
+                                        .storage
+                                        .bookmarks
+                                        .last()
+                                        .map(|b| to_node(b, state.storage.bookmarks.len().saturating_sub(1)))
+                                        .unwrap_or(Value::Null);
+                                    Ok(created)
+                                }
+                            }
+                            "update" => {
+                                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some(cur) = state.storage.bookmarks.iter().find(|b| b.id == id).cloned() {
+                                    let new_title = params
+                                        .get("title")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&cur.title)
+                                        .to_string();
+                                    let new_url = params
+                                        .get("url")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&cur.url)
+                                        .to_string();
+                                    state.storage.update_bookmark(id, new_title, new_url, cur.on_bar);
+                                    state.push_state(&chrome_webview);
+                                    let updated = state
+                                        .storage
+                                        .bookmarks
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, b)| b.id == id)
+                                        .map(|(i, b)| to_node(b, i))
+                                        .unwrap_or(Value::Null);
+                                    Ok(updated)
+                                } else {
+                                    Err(format!("Favori '{}' introuvable", id))
+                                }
+                            }
+                            "remove" => {
+                                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                if state.storage.bookmarks.iter().any(|b| b.id == id) {
+                                    state.storage.delete_bookmark(id);
+                                    state.push_state(&chrome_webview);
+                                    Ok(Value::Null)
+                                } else {
+                                    Err(format!("Favori '{}' introuvable", id))
+                                }
+                            }
+                            _ => Err(format!("Opération bookmarks.{} non supportée", op)),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    ExtBridgeCmd::HistoryOp { op, params, reply } => {
+                        let res: Result<Value, String> = match op.as_str() {
+                            "search" => {
+                                let text = params
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let max = params
+                                    .get("maxResults")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(100)
+                                    .min(500) as usize;
+                                let items: Vec<Value> = state
+                                    .storage
+                                    .history
+                                    .iter()
+                                    .filter(|h| {
+                                        text.is_empty()
+                                            || h.title.to_ascii_lowercase().contains(&text)
+                                            || h.url.to_ascii_lowercase().contains(&text)
+                                    })
+                                    .take(max)
+                                    .map(|h| {
+                                        let ts = chrono::DateTime::parse_from_rfc3339(&h.visited_at)
+                                            .map(|dt| dt.timestamp_millis() as f64)
+                                            .unwrap_or(0.0);
+                                        json!({
+                                            "id": h.id,
+                                            "url": h.url,
+                                            "title": h.title,
+                                            "lastVisitTime": ts,
+                                            "visitCount": h.visit_count,
+                                            "typedCount": 0
+                                        })
+                                    })
+                                    .collect();
+                                Ok(json!(items))
+                            }
+                            "addUrl" => {
+                                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                if url.is_empty() {
+                                    Err("Ferrum: history.addUrl nécessite une URL".to_string())
+                                } else {
+                                    state.storage.record_visit(url, url);
+                                    state.push_state(&chrome_webview);
+                                    Ok(Value::Null)
+                                }
+                            }
+                            "deleteUrl" => {
+                                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let ids: Vec<String> = state
+                                    .storage
+                                    .history
+                                    .iter()
+                                    .filter(|h| h.url == url)
+                                    .map(|h| h.id.clone())
+                                    .collect();
+                                for id in ids {
+                                    state.storage.delete_history_item(&id);
+                                }
+                                state.push_state(&chrome_webview);
+                                Ok(Value::Null)
+                            }
+                            "deleteAll" => {
+                                state.storage.clear_history();
+                                state.push_state(&chrome_webview);
+                                Ok(Value::Null)
+                            }
+                            _ => Err(format!("Opération history.{} non supportée", op)),
+                        };
+                        let _ = reply.send(res);
                     }
                     ExtBridgeCmd::SetActionBadge {
                         ext_id,
@@ -4609,10 +5166,16 @@ fn handle_chrome_ipc(
                             "complete".to_string()
                         },
                         fav_icon_url: String::new(),
+                        cdp_target_id: t.cdp_target_id.clone(),
                     });
                 if let Some(tab) = active_bridge_tab {
                     let is_internal = tab.url.starts_with("ferrum://");
-                    state.ext_bridge.trigger_action_click(id, tab);
+                    let seq = state.ext_bridge.trigger_action_click(id, tab.clone());
+                    if let Some((_, ref rt_id, false, true)) = ext_meta {
+                        if !rt_id.is_empty() {
+                            state.wake_extension_sw_via_relay(window, proxy, rt_id, seq, &tab);
+                        }
+                    }
                     if is_internal {
                         if let Some((name, _, _, _)) = ext_meta {
                             state.push_toast(

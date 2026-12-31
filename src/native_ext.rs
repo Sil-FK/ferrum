@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2DownloadOperation, ICoreWebView2Profile7, ICoreWebView2Settings8,
-        ICoreWebView2_13, ICoreWebView2_3, ICoreWebView2_4,
+        ICoreWebView2, ICoreWebView2DownloadOperation, ICoreWebView2Profile7,
+        ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_3, ICoreWebView2_4,
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
@@ -20,10 +20,11 @@ use webview2_com::{
         COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
     },
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-    BytesReceivedChangedEventHandler, CapturePreviewCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
-    NavigationCompletedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
-    ProfileGetBrowserExtensionsCompletedHandler, StateChangedEventHandler,
+    BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    CapturePreviewCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    DownloadStartingEventHandler, NavigationCompletedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
+    StateChangedEventHandler,
 };
 use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -1015,6 +1016,183 @@ where
     if unsafe { core.CapturePreview(fmt, &stream, &handler) }.is_err() {
         // Handler won't fire on immediate COM error
     }
+}
+
+/// Calls a Chrome DevTools Protocol (CDP) method on `core` and delivers the parsed JSON response.
+fn call_cdp_method<F>(core: &ICoreWebView2, method: &str, params_json: &str, on_done: F)
+where
+    F: FnOnce(Result<serde_json::Value, String>) + 'static,
+{
+    let method_h = HSTRING::from(method);
+    let params_h = HSTRING::from(params_json);
+    let method_name = method.to_string();
+    let cb = Rc::new(RefCell::new(Some(on_done)));
+    let cb_h = Rc::clone(&cb);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |hr, raw| {
+            let out = if hr.is_ok() {
+                if raw.trim().is_empty() {
+                    Ok(serde_json::Value::Object(serde_json::Map::new()))
+                } else {
+                    serde_json::from_str::<serde_json::Value>(&raw)
+                        .map_err(|e| format!("CDP {} JSON invalide: {}", method_name, e))
+                }
+            } else {
+                Err(format!("CDP {} a échoué ({:?})", method_name, hr))
+            };
+            if let Some(f) = cb_h.borrow_mut().take() {
+                f(out);
+            }
+            Ok(())
+        },
+    ));
+    if let Err(e) = unsafe { core.CallDevToolsProtocolMethod(&method_h, &params_h, &handler) } {
+        if let Some(f) = cb.borrow_mut().take() {
+            f(Err(format!("CDP {} COM error: {:?}", method, e)));
+        }
+    }
+}
+
+/// Queries the unique Chromium CDP `targetId` for a tab WebView (`Target.getTargetInfo`)
+/// so Ferrum tab IDs can be matched deterministically against Chromium targets.
+pub fn query_cdp_target_id<F>(webview: &WebView, on_done: F)
+where
+    F: FnOnce(String) + 'static,
+{
+    let controller = webview.controller();
+    let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+        return;
+    };
+    call_cdp_method(&core, "Target.getTargetInfo", "{}", move |res| {
+        if let Ok(v) = res {
+            if let Some(tid) = v
+                .get("targetInfo")
+                .and_then(|ti| ti.get("targetId"))
+                .and_then(|s| s.as_str())
+            {
+                if !tid.is_empty() {
+                    on_done(tid.to_string());
+                }
+            }
+        }
+    });
+}
+
+/// Executes extension script code inside a dedicated CDP isolated world (`Page.createIsolatedWorld`
+/// and `Runtime.evaluate` with `returnByValue: true, awaitPromise: true`) and returns the real
+/// serialized JS result (or a clear error if CDP or the script fails).
+pub fn execute_script_in_isolated_world<F>(
+    webview: &WebView,
+    world_name: &str,
+    code: &str,
+    on_done: F,
+) where
+    F: FnOnce(Result<serde_json::Value, String>) + 'static,
+{
+    let controller = webview.controller();
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(c) => c,
+        Err(_) => {
+            on_done(Err("CoreWebView2 indisponible pour cet onglet".to_string()));
+            return;
+        }
+    };
+    let core_step2 = core.clone();
+    let world_name_owned = world_name.to_string();
+    let code_owned = code.to_string();
+    let cb = Rc::new(RefCell::new(Some(on_done)));
+    let cb_step1 = Rc::clone(&cb);
+
+    call_cdp_method(&core, "Page.getFrameTree", "{}", move |ft_res| {
+        let frame_id = match ft_res {
+            Ok(v) => v
+                .get("frameTree")
+                .and_then(|ft| ft.get("frame"))
+                .and_then(|f| f.get("id"))
+                .and_then(|id| id.as_str())
+                .map(|s| s.to_string()),
+            Err(e) => {
+                if let Some(f) = cb_step1.borrow_mut().take() {
+                    f(Err(e));
+                }
+                return;
+            }
+        };
+        let Some(frame_id) = frame_id else {
+            if let Some(f) = cb_step1.borrow_mut().take() {
+                f(Err("CDP Page.getFrameTree: frameId principal introuvable".to_string()));
+            }
+            return;
+        };
+
+        let create_params = serde_json::json!({
+            "frameId": frame_id,
+            "worldName": world_name_owned,
+            "grantUniveralAccess": false
+        })
+        .to_string();
+        let core_step3 = core_step2.clone();
+        let cb_step2 = Rc::clone(&cb_step1);
+        call_cdp_method(
+            &core_step2,
+            "Page.createIsolatedWorld",
+            &create_params,
+            move |iw_res| {
+                let ctx_id = match iw_res {
+                    Ok(v) => v.get("executionContextId").and_then(|id| id.as_i64()),
+                    Err(e) => {
+                        if let Some(f) = cb_step2.borrow_mut().take() {
+                            f(Err(e));
+                        }
+                        return;
+                    }
+                };
+                let Some(ctx_id) = ctx_id else {
+                    if let Some(f) = cb_step2.borrow_mut().take() {
+                        f(Err(
+                            "CDP Page.createIsolatedWorld: executionContextId manquant".to_string()
+                        ));
+                    }
+                    return;
+                };
+
+                let eval_params = serde_json::json!({
+                    "expression": code_owned,
+                    "contextId": ctx_id,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                })
+                .to_string();
+                let cb_step3 = Rc::clone(&cb_step2);
+                call_cdp_method(&core_step3, "Runtime.evaluate", &eval_params, move |ev_res| {
+                    let final_res = match ev_res {
+                        Ok(v) => {
+                            if let Some(exc) = v.get("exceptionDetails") {
+                                let msg = exc
+                                    .get("exception")
+                                    .and_then(|e| e.get("description"))
+                                    .and_then(|d| d.as_str())
+                                    .or_else(|| exc.get("text").and_then(|t| t.as_str()))
+                                    .unwrap_or("Exception JavaScript dans le script injecté");
+                                Err(msg.to_string())
+                            } else {
+                                let val = v
+                                    .get("result")
+                                    .and_then(|r| r.get("value"))
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                                Ok(val)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Some(f) = cb_step3.borrow_mut().take() {
+                        f(final_res);
+                    }
+                });
+            },
+        );
+    });
 }
 
 /// Returns how many live Chromium download operations (in-progress or paused) are active in this process.
