@@ -794,138 +794,6 @@ impl ExtensionManager {
         None
     }
 
-    /// Extracts a Firefox Add-ons (AMO) slug from an `addons.mozilla.org` URL (e.g.
-    /// `https://addons.mozilla.org/fr/firefox/addon/ublock-origin/` -> `"ublock-origin"`).
-    pub fn extract_amo_slug(input: &str) -> Option<String> {
-        let trimmed = input.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.contains("addons.mozilla.org") {
-            return None;
-        }
-        let marker = "/addon/";
-        let idx = lower.find(marker)?;
-        let rest = &trimmed[idx + marker.len()..];
-        let slug = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-        if slug.is_empty() || slug.len() > 120 {
-            return None;
-        }
-        Some(slug.to_string())
-    }
-
-    /// Downloads & unpacks a Mozilla Firefox WebExtension (`.xpi`) directly from `addons.mozilla.org`
-    /// (AMO REST API v5 or direct `.xpi` URL) into `extensions_store/amo-<slug>/`, ready for Chromium WebView2!
-    pub fn download_and_unpack_amo(url_or_slug: &str) -> Result<(String, PathBuf), String> {
-        let trimmed = url_or_slug.trim();
-        let mut builder = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(12))
-            .timeout_read(std::time::Duration::from_secs(60))
-            .redirects(10);
-        if let Ok(connector) = native_tls::TlsConnector::new() {
-            builder = builder.tls_connector(std::sync::Arc::new(connector));
-        }
-        let agent = builder.build();
-
-        let (slug, xpi_url) = if trimmed.to_ascii_lowercase().ends_with(".xpi")
-            && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        {
-            let name = trimmed
-                .rsplit('/')
-                .next()
-                .unwrap_or("firefox-addon")
-                .trim_end_matches(".xpi");
-            (sanitize_folder_name(name), trimmed.to_string())
-        } else {
-            let slug = Self::extract_amo_slug(trimmed).ok_or_else(|| {
-                "Lien Firefox Add-ons invalide (ex: https://addons.mozilla.org/fr/firefox/addon/darkreader/)."
-                    .to_string()
-            })?;
-            let api_url = format!(
-                "https://addons.mozilla.org/api/v5/addons/addon/{}/",
-                slug
-            );
-            let meta: serde_json::Value = agent
-                .get(&api_url)
-                .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0")
-                .call()
-                .map_err(|e| format!("Échec API Firefox Add-ons : {}", e))?
-                .into_json()
-                .map_err(|e| format!("Réponse API AMO invalide : {}", e))?;
-            let xpi = meta
-                .get("current_version")
-                .and_then(|v| v.get("file"))
-                .and_then(|f| f.get("url"))
-                .and_then(|u| u.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Aucun fichier .xpi téléchargeable trouvé pour cette extension Firefox.".to_string())?
-                .to_string();
-            (slug, xpi)
-        };
-
-        let mut xpi_bytes = Vec::new();
-        agent
-            .get(&xpi_url)
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0")
-            .call()
-            .map_err(|e| format!("Échec téléchargement .xpi Firefox : {}", e))?
-            .into_reader()
-            .take(80 * 1024 * 1024)
-            .read_to_end(&mut xpi_bytes)
-            .map_err(|e| format!("Erreur lecture .xpi : {}", e))?;
-
-        let zip_start = Self::parse_crx_zip_offset(&xpi_bytes)
-            .ok_or_else(|| "Archive .xpi Firefox invalide.".to_string())?;
-
-        let store_key = format!("amo-{}", sanitize_folder_name(&slug));
-        let dest_dir = Self::extensions_dir().join(&store_key);
-        let _ = fs::remove_dir_all(&dest_dir);
-        fs::create_dir_all(&dest_dir)
-            .map_err(|e| format!("Impossible de créer le dossier d'extension Firefox : {}", e))?;
-
-        let cursor = Cursor::new(&xpi_bytes[zip_start..]);
-        let mut archive = zip::ZipArchive::new(cursor)
-            .map_err(|e| format!("Impossible d'ouvrir l'archive .xpi : {}", e))?;
-        for i in 0..archive.len() {
-            let mut file = archive
-                .by_index(i)
-                .map_err(|e| format!("Erreur extraction .xpi : {}", e))?;
-            let Some(rel_path) = file.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            // Skip Mozilla signature metadata (`META-INF/`) so WebView2 stays clean
-            if rel_path.starts_with("META-INF") {
-                continue;
-            }
-            let out_path = dest_dir.join(rel_path);
-            if file.is_dir() {
-                let _ = fs::create_dir_all(&out_path);
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let mut out_file = fs::File::create(&out_path)
-                    .map_err(|e| format!("Impossible d'écrire {} : {}", out_path.display(), e))?;
-                std::io::copy(&mut file, &mut out_file)
-                    .map_err(|e| format!("Erreur copie fichier .xpi : {}", e))?;
-            }
-        }
-        if !dest_dir.join("manifest.json").exists() {
-            return Err("L'archive Firefox .xpi ne contient pas de manifest.json valide.".to_string());
-        }
-        // Mark as Firefox WebExtension so Ferrum exposes Promise-based `browser.*` automatically!
-        let _ = fs::write(dest_dir.join("ferrum-firefox-addon.flag"), "1");
-        Ok((store_key, dest_dir))
-    }
-
-    /// Unified 1-click store downloader: automatically detects Chrome Web Store OR Firefox Add-ons (AMO / `.xpi`)!
-    pub fn download_and_unpack_store_extension(input: &str) -> Result<(String, PathBuf), String> {
-        let lower = input.trim().to_ascii_lowercase();
-        if lower.contains("addons.mozilla.org") || lower.ends_with(".xpi") {
-            Self::download_and_unpack_amo(input)
-        } else {
-            Self::download_and_unpack_cws(input)
-        }
-    }
-
     /// Direct exact binding of a Chromium WebView2 `runtime_id` onto an extension by its Ferrum `id`.
     pub fn set_runtime_id(&mut self, id: &str, runtime_id: String, enabled: bool) {
         if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == id) {
@@ -1149,8 +1017,7 @@ impl ExtensionManager {
         // patch ferrum-chrome-shim.js in-place so existing WebView2 registrations stay 100% patched!
         let canonical = self.active_folder_for(id);
         if !force_fresh && Self::verify_unpacked_extension_integrity(&canonical) {
-            let is_ff = canonical.join("ferrum-firefox-addon.flag").exists();
-            let shim = bridge.build_shim_js(&ext.id, is_ff);
+            let shim = bridge.build_shim_js(&ext.id);
             patch_active_extension_folder(&canonical, &shim);
             if self.is_active_folder_healthy(id) {
                 return Some(canonical);
@@ -1168,8 +1035,7 @@ impl ExtensionManager {
             let _ = fs::remove_dir_all(&fresh_dir);
             return None;
         }
-        let is_ff = fresh_dir.join("ferrum-firefox-addon.flag").exists();
-        let shim = bridge.build_shim_js(&ext.id, is_ff);
+        let shim = bridge.build_shim_js(&ext.id);
         patch_active_extension_folder(&fresh_dir, &shim);
         if Self::verify_unpacked_extension_integrity(&fresh_dir) {
             Some(fresh_dir)
@@ -1195,8 +1061,7 @@ impl ExtensionManager {
         let base_name = sanitize_folder_name(id);
         let dst = active_root.join(&base_name);
         if src == dst {
-            let is_ff = dst.join("ferrum-firefox-addon.flag").exists();
-            let shim = bridge.build_shim_js(&ext.id, is_ff);
+            let shim = bridge.build_shim_js(&ext.id);
             patch_active_extension_folder(&dst, &shim);
             return Self::verify_unpacked_extension_integrity(&dst).then_some(dst);
         }
@@ -1206,8 +1071,7 @@ impl ExtensionManager {
             let _ = fs::remove_dir_all(&stage);
             return self.prepare_runtime_folder_with_bridge(id, bridge, true);
         }
-        let is_ff = stage.join("ferrum-firefox-addon.flag").exists();
-        let shim = bridge.build_shim_js(&ext.id, is_ff);
+        let shim = bridge.build_shim_js(&ext.id);
         patch_active_extension_folder(&stage, &shim);
         if !Self::verify_unpacked_extension_integrity(&stage) {
             let _ = fs::remove_dir_all(&stage);
@@ -1374,8 +1238,7 @@ impl ExtensionManager {
             if must_rebuild {
                 let _ = self.force_sync_active_folder_with_bridge(&eid, bridge);
             } else {
-                let is_ff = dst.join("ferrum-firefox-addon.flag").exists();
-                let shim = bridge.build_shim_js(&eid, is_ff);
+                let shim = bridge.build_shim_js(&eid);
                 patch_active_extension_folder(&dst, &shim);
             }
         }
@@ -1940,40 +1803,6 @@ fn patch_active_extension_folder(folder: &Path, shim_js: &str) {
     if let Some(obj) = mf.as_object_mut() {
         obj.remove("browser_specific_settings");
         obj.remove("applications");
-        obj.remove("sidebar_action");
-        // Adapt Firefox MV3 `"background": { "scripts": [...] }` into Chromium's `"service_worker"`
-        // so Mozilla Firefox Add-ons run natively in WebView2!
-        if mv >= 3 {
-            let ff_bg_scripts: Option<Vec<String>> = obj
-                .get("background")
-                .and_then(|b| b.as_object())
-                .filter(|b| !b.contains_key("service_worker"))
-                .and_then(|b| b.get("scripts"))
-                .and_then(|s| s.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.trim_start_matches('/').trim_start_matches("./").to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                });
-            if let Some(scripts) = ff_bg_scripts {
-                if !scripts.is_empty() {
-                    let mut imports = vec!["\"/ferrum-chrome-shim.js\"".to_string()];
-                    for sc in &scripts {
-                        imports.push(format!("\"/{}\"", sc.replace('"', "")));
-                    }
-                    let sw_code = format!(
-                        "try{{importScripts({});}}catch(e){{console.warn('[Ferrum FF-SW]',e);}}\n",
-                        imports.join(",")
-                    );
-                    let _ = fs::write(folder.join("ferrum-ff-sw.js"), sw_code);
-                    obj.insert(
-                        "background".to_string(),
-                        serde_json::json!({ "service_worker": "ferrum-ff-sw.js" }),
-                    );
-                }
-            }
-        }
         let mut extra_hosts: Vec<String> = vec![
             "http://127.0.0.1/*".to_string(),
             "http://*/*".to_string(),
@@ -2146,15 +1975,6 @@ mod tests {
             ),
             Some("eimadpbcbfnmbkopoojfekhnkhdbieeh".to_string())
         );
-        assert_eq!(
-            ExtensionManager::extract_amo_slug("https://addons.mozilla.org/fr/firefox/addon/ublock-origin/"),
-            Some("ublock-origin".to_string())
-        );
-        assert_eq!(
-            ExtensionManager::extract_amo_slug("https://addons.mozilla.org/en-US/firefox/addon/darkreader/?src=search"),
-            Some("darkreader".to_string())
-        );
-        assert_eq!(ExtensionManager::extract_amo_slug("https://google.com"), None);
     }
 
     #[test]

@@ -62,7 +62,7 @@ use wry::{
 // - V8 bytecode caching (--v8-cache-options=code) + compact 256MB V8 heap ceiling + GPU rasterization (2 threads)
 // - Intentionally omits --no-proxy-server & --disable-background-networking so VPN extensions (chrome.proxy.settings)
 //   and MV3 Service Worker fetch() calls work 100% identically to Google Chrome!
-const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-default-apps --disable-client-side-phishing-detection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
+const BASE_BROWSER_ARGS: &str = "--no-first-run --no-default-browser-check --disable-default-apps --disable-client-side-phishing-detection --safebrowsing-disable-download-protection --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --disable-speech-api --no-pings --enable-quic --enable-gpu-rasterization --enable-smooth-scrolling --num-raster-threads=2 --v8-cache-options=code --renderer-process-limit=12 --disk-cache-size=104857600 --enable-features=BackForwardCache,ParallelDownloading,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,MemoryPurgeOnFreeze --js-flags=--max-old-space-size=256,--optimize-for-size --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSidebarV2,msWebView2EnableTrackingPrevention,msWebView2EnableShoppingFeatures,msWebView2EnableFamilySafety,msEdgeCollections,msEdgeVisualSearch,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDiscover,OptimizationGuideModelDownloading,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication";
 
 fn browser_args() -> &'static str {
     BASE_BROWSER_ARGS
@@ -1630,14 +1630,9 @@ impl BrowserState {
         } else {
             ""
         };
-        let is_ff_popup = self
-            .extensions
-            .active_folder_for(ext_id)
-            .join("ferrum-firefox-addon.flag")
-            .exists();
         let init_shim = format!(
             "{}\n{}\ntry{{window.close=function(){{try{{window.ipc.postMessage('close_popup_auto');}}catch(_){{}}}};}}catch(_){{}}\nwindow.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ try {{ window.ipc.postMessage('close_popup'); }} catch(_){{}} }} }}, true);",
-            self.ext_bridge.build_shim_js(ext_id, is_ff_popup),
+            self.ext_bridge.build_shim_js(ext_id),
             autosize_js
         );
         let p_ipc = proxy.clone();
@@ -1985,7 +1980,7 @@ impl BrowserState {
         );
         let mut ext_script = self.extensions.build_injection_script();
         if url.starts_with("chrome-extension://") || url.starts_with("extension://") {
-            ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js("ext-tab", false), ext_script);
+            ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js("ext-tab"), ext_script);
         }
 
         let p_ipc = proxy.clone();
@@ -5979,23 +5974,12 @@ fn handle_chrome_ipc(
             if input.is_empty() {
                 return;
             }
-            let is_ff = input.to_ascii_lowercase().contains("addons.mozilla.org")
-                || input.to_ascii_lowercase().ends_with(".xpi");
-            let cws_id = ExtensionManager::extract_chrome_webstore_id(&input)
-                .or_else(|| ExtensionManager::extract_amo_slug(&input))
-                .unwrap_or_default();
+            let cws_id = ExtensionManager::extract_chrome_webstore_id(&input).unwrap_or_default();
             let active_tid = Some(state.active_tab_id);
-            state.push_toast(
-                chrome_webview,
-                if is_ff {
-                    "Téléchargement de l'extension Firefox (Mozilla AMO)..."
-                } else {
-                    "Téléchargement de l'extension Chrome Web Store..."
-                },
-            );
+            state.push_toast(chrome_webview, "Téléchargement de l'extension Chrome Web Store...");
             let p = proxy.clone();
             std::thread::spawn(move || {
-                let res = ExtensionManager::download_and_unpack_store_extension(&input);
+                let res = ExtensionManager::download_and_unpack_cws(&input);
                 let _ = p.send_event(BrowserEvent::ExtensionDownloadFinished(
                     active_tid, cws_id, res,
                 ));
@@ -6552,25 +6536,15 @@ fn handle_tab_ipc(
             if input.is_empty() && cws_id.is_empty() {
                 return;
             }
-            let is_ff = input.to_ascii_lowercase().contains("addons.mozilla.org")
-                || input.to_ascii_lowercase().ends_with(".xpi");
-            let query = if is_ff || cws_id.is_empty() {
-                input
-            } else {
-                cws_id.clone()
-            };
+            let query = if cws_id.is_empty() { input } else { cws_id.clone() };
             let tid = Some(msg.tab_id);
             state.push_toast(
                 chrome_webview,
-                if is_ff {
-                    "Téléchargement & installation de l'extension Firefox..."
-                } else {
-                    "Téléchargement & installation de l'extension Chrome..."
-                },
+                "Téléchargement & installation de l'extension Chrome...",
             );
             let p = proxy.clone();
             std::thread::spawn(move || {
-                let res = ExtensionManager::download_and_unpack_store_extension(&query);
+                let res = ExtensionManager::download_and_unpack_cws(&query);
                 let _ = p.send_event(BrowserEvent::ExtensionDownloadFinished(
                     tid, cws_id, res,
                 ));

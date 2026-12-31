@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2DownloadOperation, ICoreWebView2Profile7, ICoreWebView2_13, ICoreWebView2_3,
-        ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+        ICoreWebView2DownloadOperation, ICoreWebView2Profile7, ICoreWebView2Settings8,
+        ICoreWebView2_13, ICoreWebView2_3, ICoreWebView2_4,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
@@ -657,6 +658,13 @@ where
         let Ok(core) = controller.CoreWebView2() else {
             return;
         };
+        // CRITICAL: Disable WebView2's headless SmartScreen reputation stall so `.exe` / `.msi` downloads
+        // NEVER hang indefinitely at 99.9% when `SetHandled(true)` suppresses Edge's default flyout!
+        if let Ok(settings) = core.Settings() {
+            if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+                let _ = settings8.SetIsReputationCheckingRequired(false);
+            }
+        }
         let Ok(core4) = core.cast::<ICoreWebView2_4>() else {
             return;
         };
@@ -724,6 +732,26 @@ where
                         total_bytes: total,
                         speed_bps,
                     });
+                }
+                if force {
+                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    if op.State(&mut st).is_ok() && st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                        let removed = ACTIVE_DOWNLOAD_OPS.with(|map| map.borrow_mut().remove(&id_prog).is_some());
+                        if removed {
+                            let mut fp_pw = PWSTR::null();
+                            let _ = op.ResultFilePath(&mut fp_pw);
+                            let fp_s = take_pwstr(fp_pw);
+                            let final_path = if fp_s.is_empty() { None } else { Some(PathBuf::from(fp_s)) };
+                            on_ev_prog(NativeDownloadEvent::StateChanged {
+                                id: id_prog.clone(),
+                                status: "completed".to_string(),
+                                bytes_received: received,
+                                total_bytes: total,
+                                can_resume: false,
+                                final_path,
+                            });
+                        }
+                    }
                 }
                 Ok(())
             }));
@@ -795,6 +823,23 @@ where
             }));
             let mut state_tok = 0i64;
             let _ = op.add_StateChanged(&state_handler, &mut state_tok);
+
+            // Handle ultra-fast downloads that already completed before add_StateChanged finished registering!
+            let mut cur_st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            if op.State(&mut cur_st).is_ok() && cur_st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                let removed = ACTIVE_DOWNLOAD_OPS.with(|map| map.borrow_mut().remove(&id).is_some());
+                if removed {
+                    let (rec, tot) = read_op_counts(&op);
+                    on_event(NativeDownloadEvent::StateChanged {
+                        id,
+                        status: "completed".to_string(),
+                        bytes_received: rec.max(tot),
+                        total_bytes: tot.max(rec),
+                        can_resume: false,
+                        final_path: Some(dest_path),
+                    });
+                }
+            }
 
             Ok(())
         }));

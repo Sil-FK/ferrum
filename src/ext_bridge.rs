@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Bump this version whenever `ferrum-chrome-shim.js` changes so Ferrum automatically clears
 /// Chromium's cached MV3 Service Worker `ScriptCache` on startup before WebView2 boots.
-pub const SHIM_VERSION: &str = "v10-native-msg-capture-firefox-2026-12";
+pub const SHIM_VERSION: &str = "v11-chrome-native-clean-2026-12";
 
 /// Live Chrome toolbar badge state (supports text, background color & text color).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -364,11 +364,10 @@ impl ExtBridge {
     /// Generates the self-contained `__ferrum_chrome_shim.js` injected into both MV3 Service Workers
     /// and Extension Popups/Options pages so `chrome.tabs`, `chrome.scripting`, `chrome.alarms`,
     /// `chrome.windows`, and `chrome.action` work seamlessly in Ferrum!
-    pub fn build_shim_js(&self, ferrum_ext_id: &str, is_firefox: bool) -> String {
+    pub fn build_shim_js(&self, ferrum_ext_id: &str) -> String {
         let base_json = serde_json::to_string(&self.base_url()).unwrap_or_else(|_| "\"\"".into());
         let token_json = serde_json::to_string(&self.token).unwrap_or_else(|_| "\"\"".into());
         let ext_json = serde_json::to_string(ferrum_ext_id).unwrap_or_else(|_| "\"\"".into());
-        let ff_flag = if is_firefox { "true" } else { "false" };
 
         format!(
             r##"/* Ferrum Native Chrome Extension API Bridge (tabs, scripting, alarms, windows, action) */
@@ -1525,10 +1524,10 @@ impl ExtBridge {
   }});
 
   try {{ Object.defineProperty(G, 'chrome', {{ value: chromeProxy, configurable: true, writable: true }}); }} catch(_) {{}}
-  // IMPORTANT: NEVER invent `globalThis.browser` for Chrome extensions (preserves webextension-polyfill!).
-  // For Mozilla Firefox Add-ons (.xpi / addons.mozilla.org), expose `globalThis.browser = chromeProxy`!
-  const IS_FIREFOX_ADDON = {is_firefox};
-  if ((typeof G.browser !== 'undefined' && G.browser) || IS_FIREFOX_ADDON) {{
+  // IMPORTANT: NEVER invent `globalThis.browser` on Chromium!
+  // Extensions using Mozilla's `webextension-polyfill` (Adblock Plus, AdBlock, Dark Reader, etc.)
+  // check `if (!globalThis.browser?.runtime?.id)` to wrap `chrome.*` into Promise-based `browser.*`.
+  if (typeof G.browser !== 'undefined' && G.browser) {{
     try {{ Object.defineProperty(G, 'browser', {{ value: chromeProxy, configurable: true, writable: true }}); }} catch(_) {{}}
   }}
 }})(typeof globalThis !== 'undefined' ? globalThis : self);
@@ -1536,7 +1535,6 @@ impl ExtBridge {
             base = base_json,
             token = token_json,
             ext_id = ext_json,
-            is_firefox = ff_flag,
         )
     }
 }
@@ -2088,14 +2086,11 @@ mod tests {
         assert_eq!(reloaded.load(Ordering::Relaxed), 42);
 
         // Verify shim preserves webextension-polyfill compatibility (never unconditionally creates globalThis.browser)
-        let shim = bridge.build_shim_js("test-ext", false);
-        assert!(shim.contains("if ((typeof G.browser !== 'undefined' && G.browser) || IS_FIREFOX_ADDON)"));
-        assert!(shim.contains("IS_FIREFOX_ADDON = false"));
+        let shim = bridge.build_shim_js("test-ext");
+        assert!(shim.contains("if (typeof G.browser !== 'undefined' && G.browser)"));
         assert!(shim.contains("rawChrome.tabs.sendMessage"));
         assert!(shim.contains("tabs.captureVisibleTab"));
         assert!(shim.contains("downloads.download"));
-        let ff_shim = bridge.build_shim_js("ff-ext", true);
-        assert!(ff_shim.contains("IS_FIREFOX_ADDON = true"));
         assert!(shim.contains("overrideNative("));
         assert!(shim.contains("getAllFrames"));
         assert!(shim.contains("webRequest: webRequestApi"));
