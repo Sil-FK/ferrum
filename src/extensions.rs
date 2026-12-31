@@ -1463,25 +1463,21 @@ try {{
                 builtin: true,
                 source_dir: String::new(),
                 matches: vec!["<all_urls>".to_string()],
-                exclude_matches: Vec::new(),
+                exclude_matches: vec![
+                    "*://*.youtube.com/*".to_string(),
+                    "*://youtube.com/*".to_string(),
+                    "*://youtu.be/*".to_string(),
+                ],
                 css_code: r#"
 iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[id*="google_ads"],
 ins.adsbygoogle, .adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="ad_banner"],
-[id*="taboola"], [class*="taboola"], [class*="outbrain"], .sponsored-ad, .ytp-ad-overlay-container {
+[id*="taboola"], [class*="taboola"], [class*="outbrain"], .sponsored-ad {
   display: none !important;
   visibility: hidden !important;
   height: 0 !important;
 }
 "#.to_string(),
-                js_code: r#"
-if (!window.__ferrumYtSkip && location.hostname.includes('youtube.com')) {
-  window.__ferrumYtSkip = true;
-  setInterval(() => {
-    const skipBtn = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
-    if (skipBtn) skipBtn.click();
-  }, 1000);
-}
-"#.to_string(),
+                js_code: String::new(),
                 permissions: vec!["webRequest".to_string(), "cosmeticFilter".to_string()],
             },
             Extension {

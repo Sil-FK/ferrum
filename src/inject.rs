@@ -252,6 +252,10 @@ pub fn build_core_tab_script(
     return !!node.closest('#ferrum-inspector-host, #ferrum-translate-host, #ferrum-ctx-host, #ferrum-autofill-host, #ferrum-inspect-hl, #ferrum-inspect-tip, #ferrum-reader-overlay, #ferrum-cws-host');
   }}
 
+  // Preserve 100% untouched native prototypes (fetch, XHR, console) on YouTube & DRM streaming platforms
+  // so BotGuard / PO Token / anti-tamper checks NEVER falsely block playback ("Contenu indisponible")!
+  const IS_STRICT_MEDIA = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|twitch\.tv|netflix\.com|disneyplus\.com|primevideo\.com)$/i.test(location.hostname || '');
+
   // Lightweight ring buffers for the Docked In-Page Inspector (zero CPU waste when Inspector is closed!)
   let inspectorOpenFlag = false;
   const __logs = [];
@@ -268,13 +272,15 @@ pub fn build_core_tab_script(
     if (__logs.length > 120) __logs.shift();
     if (window.__ferrumInspectorRefresh) window.__ferrumInspectorRefresh('console');
   }}
-  ['log', 'warn', 'error', 'info'].forEach(lvl => {{
-    const orig = console[lvl];
-    console[lvl] = function() {{
-      if (inspectorOpenFlag || lvl === 'error') pushLog(lvl, arguments);
-      return orig && orig.apply(console, arguments);
-    }};
-  }});
+  if (!IS_STRICT_MEDIA) {{
+    ['log', 'warn', 'error', 'info'].forEach(lvl => {{
+      const orig = console[lvl];
+      console[lvl] = function() {{
+        if (inspectorOpenFlag || lvl === 'error') pushLog(lvl, arguments);
+        return orig && orig.apply(console, arguments);
+      }};
+    }});
+  }}
   window.addEventListener('error', (ev) => pushLog('error', [ev.message || 'Erreur JS']));
   window.addEventListener('unhandledrejection', (ev) => pushLog('error', ['Promise rejetée:', ev.reason]));
 
@@ -290,7 +296,7 @@ pub fn build_core_tab_script(
   const BLOCKED_SET = new Set(Array.isArray(BLOCKED_HOSTS) ? BLOCKED_HOSTS : []);
 
   function isBlocked(u) {{
-    if (!ADBLOCK || !BLOCKED_SET.size) return false;
+    if (!ADBLOCK || IS_STRICT_MEDIA || !BLOCKED_SET.size) return false;
     try {{
       const url = new URL(u, window.location.href);
       let h = url.hostname.toLowerCase();
@@ -304,71 +310,73 @@ pub fn build_core_tab_script(
     return false;
   }}
 
-  const origFetch = window.fetch;
-  if (origFetch) {{
-    window.fetch = function(input, init) {{
-      const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+  if (!IS_STRICT_MEDIA) {{
+    const origFetch = window.fetch;
+    if (origFetch) {{
+      window.fetch = function(input, init) {{
+        const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        if (u && isBlocked(u)) {{
+          postFerrum('ad_blocked', {{ url: u }});
+          if (inspectorOpenFlag) pushReq({{ method: (init && init.method) || (input && input.method) || 'GET', url: u, status: 'BLOQUÉ', ms: 0 }});
+          return Promise.resolve(new Response('', {{ status: 204 }}));
+        }}
+        if (!inspectorOpenFlag) {{
+          return origFetch.apply(this, arguments);
+        }}
+        const method = (init && init.method) || (input && input.method) || 'GET';
+        const t0 = performance.now();
+        return origFetch.apply(this, arguments).then(res => {{
+          pushReq({{ method, url: u, status: res.status, ms: Math.round(performance.now() - t0) }});
+          return res;
+        }}).catch(err => {{
+          pushReq({{ method, url: u, status: 'ERR', ms: Math.round(performance.now() - t0) }});
+          throw err;
+        }});
+      }};
+    }}
+
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url) {{
+      const u = typeof url === 'string' ? url : String(url || '');
       if (u && isBlocked(u)) {{
         postFerrum('ad_blocked', {{ url: u }});
-        if (inspectorOpenFlag) pushReq({{ method: (init && init.method) || (input && input.method) || 'GET', url: u, status: 'BLOQUÉ', ms: 0 }});
-        return Promise.resolve(new Response('', {{ status: 204 }}));
+        if (inspectorOpenFlag) pushReq({{ method: method || 'GET', url: u, status: 'BLOQUÉ', ms: 0 }});
+        this.__ferrumBlocked = true;
+        return;
       }}
-      if (!inspectorOpenFlag) {{
-        return origFetch.apply(this, arguments);
+      this.__ferrumBlocked = false;
+      if (inspectorOpenFlag) {{
+        this.__fMethod = method || 'GET';
+        this.__fUrl = u;
       }}
-      const method = (init && init.method) || (input && input.method) || 'GET';
-      const t0 = performance.now();
-      return origFetch.apply(this, arguments).then(res => {{
-        pushReq({{ method, url: u, status: res.status, ms: Math.round(performance.now() - t0) }});
-        return res;
-      }}).catch(err => {{
-        pushReq({{ method, url: u, status: 'ERR', ms: Math.round(performance.now() - t0) }});
-        throw err;
-      }});
+      return origOpen.apply(this, arguments);
+    }};
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function() {{
+      if (this.__ferrumBlocked) {{
+        // CRITICAL: Always settle blocked XHR immediately so websites NEVER hang 10-30s waiting for a timeout!
+        const self = this;
+        setTimeout(() => {{
+          try {{
+            Object.defineProperty(self, 'readyState', {{ value: 4, configurable: true }});
+            Object.defineProperty(self, 'status', {{ value: 0, configurable: true }});
+          }} catch(_) {{}}
+          try {{ if (typeof self.onerror === 'function') self.onerror(new ProgressEvent('error')); }} catch(_) {{}}
+          try {{ self.dispatchEvent(new ProgressEvent('error')); }} catch(_) {{}}
+          try {{ if (typeof self.onloadend === 'function') self.onloadend(new ProgressEvent('loadend')); }} catch(_) {{}}
+          try {{ self.dispatchEvent(new ProgressEvent('loadend')); }} catch(_) {{}}
+        }}, 0);
+        return;
+      }}
+      if (inspectorOpenFlag) {{
+        const t0 = performance.now();
+        this.addEventListener('loadend', () => {{
+          pushReq({{ method: this.__fMethod || 'GET', url: this.__fUrl || '', status: this.status || 'ERR', ms: Math.round(performance.now() - t0) }});
+        }}, {{ once: true }});
+      }}
+      return origSend.apply(this, arguments);
     }};
   }}
-
-  const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url) {{
-    const u = typeof url === 'string' ? url : String(url || '');
-    if (u && isBlocked(u)) {{
-      postFerrum('ad_blocked', {{ url: u }});
-      if (inspectorOpenFlag) pushReq({{ method: method || 'GET', url: u, status: 'BLOQUÉ', ms: 0 }});
-      this.__ferrumBlocked = true;
-      return;
-    }}
-    this.__ferrumBlocked = false;
-    if (inspectorOpenFlag) {{
-      this.__fMethod = method || 'GET';
-      this.__fUrl = u;
-    }}
-    return origOpen.apply(this, arguments);
-  }};
-  const origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function() {{
-    if (this.__ferrumBlocked) {{
-      // CRITICAL: Always settle blocked XHR immediately so websites NEVER hang 10-30s waiting for a timeout!
-      const self = this;
-      setTimeout(() => {{
-        try {{
-          Object.defineProperty(self, 'readyState', {{ value: 4, configurable: true }});
-          Object.defineProperty(self, 'status', {{ value: 0, configurable: true }});
-        }} catch(_) {{}}
-        try {{ if (typeof self.onerror === 'function') self.onerror(new ProgressEvent('error')); }} catch(_) {{}}
-        try {{ self.dispatchEvent(new ProgressEvent('error')); }} catch(_) {{}}
-        try {{ if (typeof self.onloadend === 'function') self.onloadend(new ProgressEvent('loadend')); }} catch(_) {{}}
-        try {{ self.dispatchEvent(new ProgressEvent('loadend')); }} catch(_) {{}}
-      }}, 0);
-      return;
-    }}
-    if (inspectorOpenFlag) {{
-      const t0 = performance.now();
-      this.addEventListener('loadend', () => {{
-        pushReq({{ method: this.__fMethod || 'GET', url: this.__fUrl || '', status: this.status || 'ERR', ms: Math.round(performance.now() - t0) }});
-      }}, {{ once: true }});
-    }}
-    return origSend.apply(this, arguments);
-  }};
 
   // Real-time blocked ad/tracker resource detector for DNR extensions (uBlock Origin Lite, youBlock Lite, etc.)
   (function() {{
