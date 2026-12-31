@@ -1717,11 +1717,17 @@ pub fn build_core_tab_script(
 
   function getCwsExtId() {{
     const host = (window.location.hostname || '').toLowerCase();
-    if (host !== 'chromewebstore.google.com' && host !== 'chrome.google.com') return '';
     const path = window.location.pathname || '';
-    if (!/\/(detail|webstore\/detail)\//i.test(path)) return '';
-    const m = path.match(/\/([a-p]{{32}})(?:\/|$)/);
-    return m ? m[1] : '';
+    if (host === 'chromewebstore.google.com' || host === 'chrome.google.com') {{
+      if (!/\/(detail|webstore\/detail)\//i.test(path)) return '';
+      const m = path.match(/\/([a-p]{{32}})(?:\/|$)/);
+      return m ? m[1] : '';
+    }}
+    if (host === 'addons.mozilla.org') {{
+      const m = path.match(/\/addon\/([^\/?#]+)/i);
+      return m ? m[1] : '';
+    }}
+    return '';
   }}
 
   function triggerCwsInstall(extId) {{
@@ -1810,8 +1816,9 @@ pub fn build_core_tab_script(
       `));
       const card = mk('div', {{ className: 'card' }});
       const info = mk('div', {{ className: 'info' }});
-      info.appendChild(mk('span', {{ className: 't' }}, 'Chrome Web Store • Ferrum'));
-      cwsSubEl = mk('span', {{ className: 's' }}, 'Installation native Chromium 1 clic');
+      const isAmo = (window.location.hostname || '').toLowerCase() === 'addons.mozilla.org';
+      info.appendChild(mk('span', {{ className: 't' }}, isAmo ? '🦊 Firefox Add-ons • Ferrum' : 'Chrome Web Store • Ferrum'));
+      cwsSubEl = mk('span', {{ className: 's' }}, isAmo ? 'Installation directe .xpi Firefox 1 clic' : 'Installation native Chromium 1 clic');
       info.appendChild(cwsSubEl);
       cwsBtnEl = mk('button', {{ className: 'btn' }}, '+ Ajouter à Ferrum');
       cwsBtnEl.onclick = () => triggerCwsInstall(cwsCurExtId);
@@ -1830,7 +1837,7 @@ pub fn build_core_tab_script(
     const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
     if (!btn) return;
     const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-    if (/ajouter à chrome|add to chrome|installer|obtenir|get extension/i.test(txt) && txt.length < 48) {{
+    if (/ajouter à chrome|add to chrome|ajouter à firefox|add to firefox|installer|obtenir|get extension/i.test(txt) && txt.length < 48) {{
       e.preventDefault();
       e.stopPropagation();
       triggerCwsInstall(extId);

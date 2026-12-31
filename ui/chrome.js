@@ -533,7 +533,7 @@
     active_profile_id: 'default',
     active_profile: null,
     update: {
-      current_version: '2.1.9',
+      current_version: '2.2.0',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -2739,6 +2739,7 @@
         `).join('')}
         <div class="menu-divider"></div>
         <button class="menu-item" id="sp-repair-yt"><span class="menu-item-left">${ic('play')}<span>Réparer la lecture YouTube</span></span></button>
+        <button class="menu-item" id="sp-open-amo"><span class="menu-item-left">${ic('globe')}<span>Firefox Add-ons (Mozilla)</span></span></button>
         <button class="menu-item" id="sp-open-ext"><span class="menu-item-left">${ic('settings')}<span>Gérer les extensions</span></span></button>
         <button class="menu-item" id="sp-import-chrome"><span class="menu-item-left">${ic('google')}<span>Importer depuis Google Chrome</span></span></button>
         <button class="menu-item" id="sp-load-ext"><span class="menu-item-left">${ic('folder')}<span>Charger un dossier local</span></span></button>
@@ -2746,6 +2747,7 @@
       const spFixBtn = box.querySelector('#sp-fix-yt-conflict');
       if (spFixBtn) spFixBtn.onclick = () => { ipc('repair_youtube_playback'); closeSidePanel(); };
       box.querySelector('#sp-repair-yt').onclick = () => { ipc('repair_youtube_playback'); closeSidePanel(); };
+      box.querySelector('#sp-open-amo').onclick = () => { ipc('new_tab', { url: 'https://addons.mozilla.org/fr/firefox/extensions/' }); closeSidePanel(); };
       box.querySelector('#sp-open-ext').onclick = () => { ipc('new_tab', { url: 'ferrum://extensions' }); closeSidePanel(); };
       box.querySelector('#sp-load-ext').onclick = () => ipc('install_extension_folder');
       box.querySelector('#sp-import-chrome').onclick = () => ipc('import_chrome_extensions');
@@ -3284,13 +3286,14 @@
       <div class="page-shell">
         <div class="page-header">
           <div>
-            <h1>${ic('puzzle', 'ic ic-lg')} Extensions Chrome &amp; Ferrum</h1>
-            <div style="margin-top:4px;color:var(--text-secondary);">Les extensions activées apparaissent directement en haut dans ta barre d'outils pour les activer/désactiver en 1 clic.</div>
+            <h1>${ic('puzzle', 'ic ic-lg')} Extensions Chrome &amp; Firefox</h1>
+            <div style="margin-top:4px;color:var(--text-secondary);">Compatible Chrome Web Store (.crx) ET Mozilla Firefox Add-ons (.xpi) en 1 clic — épinglées dans ta barre du haut.</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-primary" id="ext-open-store">${ic('globe', 'ic ic-sm')} Ouvrir le Chrome Web Store</button>
+            <button class="btn btn-primary" id="ext-open-store">${ic('globe', 'ic ic-sm')} Chrome Web Store</button>
+            <button class="btn" id="ext-open-amo">${ic('globe', 'ic ic-sm')} Firefox Add-ons</button>
             <button class="btn" id="ext-repair-yt">${ic('play', 'ic ic-sm')} Réparer YouTube</button>
-            <button class="btn" id="ext-import-chrome">${ic('google', 'ic ic-sm')} Importer depuis Chrome</button>
+            <button class="btn" id="ext-import-chrome">${ic('google', 'ic ic-sm')} Importer Chrome</button>
             <button class="btn" id="ext-install">${ic('folder', 'ic ic-sm')} Dossier local</button>
             <button class="btn" id="ext-reload">${ic('reload', 'ic ic-sm')}</button>
           </div>
@@ -3309,13 +3312,13 @@
         ` : ''}
 
         <div class="card">
-          <div class="card-title">${ic('download', 'ic ic-sm')} Télécharger directement une extension du Chrome Web Store</div>
+          <div class="card-title">${ic('download', 'ic ic-sm')} Télécharger directement depuis Chrome Web Store ou Firefox Add-ons (Mozilla)</div>
           <div style="display:flex;gap:8px;align-items:center;">
-            <input class="input-field" id="ext-cws-url" placeholder="Colle l'URL Chrome Web Store (ex: https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh)..." />
+            <input class="input-field" id="ext-cws-url" placeholder="Colle une URL Chrome Web Store ou Firefox Add-ons (ex: https://addons.mozilla.org/fr/firefox/addon/darkreader/)..." />
             <button class="btn btn-primary" id="ext-cws-go">Télécharger &amp; Installer</button>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);margin-top:7px;">
-            Astuce : quand tu navigues sur le <strong>Chrome Web Store</strong> dans Ferrum, un bouton bleu <em>Installer sur Ferrum</em> apparaît automatiquement sous la barre d'adresse !
+            Astuce : sur le <strong>Chrome Web Store</strong> comme sur <strong>Firefox Add-ons (addons.mozilla.org)</strong>, un bouton <em>+ Ajouter à Ferrum</em> apparaît automatiquement en bas à droite !
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
             <button class="btn btn-sm" id="ext-quick-gtranslate">${ic('translate', 'ic ic-sm')} + Google Traduction (Officiel Chrome)</button>
@@ -3352,6 +3355,7 @@
       </div>
     `;
     vp.querySelector('#ext-open-store').onclick = () => ipc('new_tab', { url: 'https://chromewebstore.google.com' });
+    vp.querySelector('#ext-open-amo').onclick = () => ipc('new_tab', { url: 'https://addons.mozilla.org/fr/firefox/extensions/' });
     vp.querySelector('#ext-repair-yt').onclick = () => ipc('repair_youtube_playback');
     const fixYtBtn = vp.querySelector('#ext-fix-yt-conflicts');
     if (fixYtBtn) fixYtBtn.onclick = () => ipc('repair_youtube_playback');
@@ -3547,7 +3551,7 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
-    const curVer = (state.update && state.update.current_version) || '2.1.9';
+    const curVer = (state.update && state.update.current_version) || '2.2.0';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">

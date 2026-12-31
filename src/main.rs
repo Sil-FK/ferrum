@@ -1630,9 +1630,14 @@ impl BrowserState {
         } else {
             ""
         };
+        let is_ff_popup = self
+            .extensions
+            .active_folder_for(ext_id)
+            .join("ferrum-firefox-addon.flag")
+            .exists();
         let init_shim = format!(
             "{}\n{}\ntry{{window.close=function(){{try{{window.ipc.postMessage('close_popup_auto');}}catch(_){{}}}};}}catch(_){{}}\nwindow.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ try {{ window.ipc.postMessage('close_popup'); }} catch(_){{}} }} }}, true);",
-            self.ext_bridge.build_shim_js(ext_id),
+            self.ext_bridge.build_shim_js(ext_id, is_ff_popup),
             autosize_js
         );
         let p_ipc = proxy.clone();
@@ -1980,7 +1985,7 @@ impl BrowserState {
         );
         let mut ext_script = self.extensions.build_injection_script();
         if url.starts_with("chrome-extension://") || url.starts_with("extension://") {
-            ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js("ext-tab"), ext_script);
+            ext_script = format!("{}\n{}", self.ext_bridge.build_shim_js("ext-tab", false), ext_script);
         }
 
         let p_ipc = proxy.clone();
@@ -4219,6 +4224,111 @@ fn main() {
                             }
                         }
                     }
+                    ExtBridgeCmd::CaptureVisibleTab { jpeg, reply } => {
+                        if let Some(tab) = state.active_tab() {
+                            if let Some(ref wv) = tab.webview {
+                                native_ext::capture_tab_preview_data_url(wv, jpeg, move |data_url| {
+                                    let _ = reply.send(data_url);
+                                });
+                            } else {
+                                let _ = reply.send(String::new());
+                            }
+                        } else {
+                            let _ = reply.send(String::new());
+                        }
+                    }
+                    ExtBridgeCmd::DownloadUrl { url, filename } => {
+                        let dl_dir = PathBuf::from(&state.config.download_dir);
+                        let _ = std::fs::create_dir_all(&dl_dir);
+                        let safe_name = if filename.trim().is_empty() {
+                            let ext = if url.contains("image/jpeg") {
+                                "jpg"
+                            } else if url.contains("image/gif") {
+                                "gif"
+                            } else if url.contains("video/webm") {
+                                "webm"
+                            } else {
+                                "png"
+                            };
+                            format!("capture-{}.{}", Utc::now().format("%Y%m%d-%H%M%S"), ext)
+                        } else {
+                            PathBuf::from(&filename)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "extension-file.bin".to_string())
+                        };
+                        let dest = unique_download_path(&dl_dir, &safe_name);
+                        if let Some(rest) = url.strip_prefix("data:") {
+                            if let Some((_, b64_part)) = rest.split_once(";base64,") {
+                                if let Ok(bytes) = B64.decode(b64_part.trim()) {
+                                    if std::fs::write(&dest, &bytes).is_ok() {
+                                        let fname = dest
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or(safe_name);
+                                        let dl_id = format!("ext-dl-{}", Utc::now().timestamp_millis());
+                                        state.storage.add_download_with_id(
+                                            dl_id.clone(),
+                                            fname.clone(),
+                                            "extension".to_string(),
+                                            dest.to_string_lossy().to_string(),
+                                            bytes.len() as u64,
+                                        );
+                                        state.storage.update_download_state(
+                                            &dl_id,
+                                            "completed",
+                                            bytes.len() as u64,
+                                            bytes.len() as u64,
+                                            false,
+                                            Some(dest.to_string_lossy().to_string()),
+                                        );
+                                        state.push_state(&chrome_webview);
+                                        state.push_toast(
+                                            &chrome_webview,
+                                            &format!("Enregistré : {}", fname),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if url.starts_with("http://") || url.starts_with("https://") {
+                            let p_dl = proxy.clone();
+                            std::thread::spawn(move || {
+                                let mut builder = ureq::AgentBuilder::new()
+                                    .timeout_connect(Duration::from_secs(12))
+                                    .timeout_read(Duration::from_secs(60));
+                                if let Ok(c) = native_tls::TlsConnector::new() {
+                                    builder = builder.tls_connector(Arc::new(c));
+                                }
+                                if let Ok(resp) = builder.build().get(&url).call() {
+                                    let mut buf = Vec::new();
+                                    if std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)
+                                        .is_ok()
+                                        && std::fs::write(&dest, &buf).is_ok()
+                                    {
+                                        let _ = p_dl.send_event(BrowserEvent::NativeDownload(
+                                            native_ext::NativeDownloadEvent::StateChanged {
+                                                id: format!("ext-dl-{}", Utc::now().timestamp_millis()),
+                                                status: "completed".to_string(),
+                                                bytes_received: buf.len() as u64,
+                                                total_bytes: buf.len() as u64,
+                                                can_resume: false,
+                                                final_path: Some(dest),
+                                            },
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ExtBridgeCmd::OpenDownloadsFolder => {
+                        let dl_dir = PathBuf::from(&state.config.download_dir);
+                        let _ = std::fs::create_dir_all(&dl_dir);
+                        #[cfg(target_os = "windows")]
+                        let _ = Command::new("explorer")
+                            .arg(&dl_dir)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    }
                     ExtBridgeCmd::SetActionBadge {
                         ext_id,
                         tab_id,
@@ -5869,12 +5979,23 @@ fn handle_chrome_ipc(
             if input.is_empty() {
                 return;
             }
-            let cws_id = ExtensionManager::extract_chrome_webstore_id(&input).unwrap_or_default();
+            let is_ff = input.to_ascii_lowercase().contains("addons.mozilla.org")
+                || input.to_ascii_lowercase().ends_with(".xpi");
+            let cws_id = ExtensionManager::extract_chrome_webstore_id(&input)
+                .or_else(|| ExtensionManager::extract_amo_slug(&input))
+                .unwrap_or_default();
             let active_tid = Some(state.active_tab_id);
-            state.push_toast(chrome_webview, "Téléchargement de l'extension Chrome Web Store...");
+            state.push_toast(
+                chrome_webview,
+                if is_ff {
+                    "Téléchargement de l'extension Firefox (Mozilla AMO)..."
+                } else {
+                    "Téléchargement de l'extension Chrome Web Store..."
+                },
+            );
             let p = proxy.clone();
             std::thread::spawn(move || {
-                let res = ExtensionManager::download_and_unpack_cws(&input);
+                let res = ExtensionManager::download_and_unpack_store_extension(&input);
                 let _ = p.send_event(BrowserEvent::ExtensionDownloadFinished(
                     active_tid, cws_id, res,
                 ));
@@ -6431,15 +6552,25 @@ fn handle_tab_ipc(
             if input.is_empty() && cws_id.is_empty() {
                 return;
             }
-            let query = if cws_id.is_empty() { input } else { cws_id.clone() };
+            let is_ff = input.to_ascii_lowercase().contains("addons.mozilla.org")
+                || input.to_ascii_lowercase().ends_with(".xpi");
+            let query = if is_ff || cws_id.is_empty() {
+                input
+            } else {
+                cws_id.clone()
+            };
             let tid = Some(msg.tab_id);
             state.push_toast(
                 chrome_webview,
-                "Téléchargement & installation de l'extension Chrome...",
+                if is_ff {
+                    "Téléchargement & installation de l'extension Firefox..."
+                } else {
+                    "Téléchargement & installation de l'extension Chrome..."
+                },
             );
             let p = proxy.clone();
             std::thread::spawn(move || {
-                let res = ExtensionManager::download_and_unpack_cws(&query);
+                let res = ExtensionManager::download_and_unpack_store_extension(&query);
                 let _ = p.send_event(BrowserEvent::ExtensionDownloadFinished(
                     tid, cws_id, res,
                 ));

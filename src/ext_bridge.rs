@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Bump this version whenever `ferrum-chrome-shim.js` changes so Ferrum automatically clears
 /// Chromium's cached MV3 Service Worker `ScriptCache` on startup before WebView2 boots.
-pub const SHIM_VERSION: &str = "v9-atomic-sw-reset-2026-12";
+pub const SHIM_VERSION: &str = "v10-native-msg-capture-firefox-2026-12";
 
 /// Live Chrome toolbar badge state (supports text, background color & text color).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -83,6 +83,15 @@ pub enum ExtBridgeCmd {
         tab_id: Option<u64>,
         message: Value,
     },
+    CaptureVisibleTab {
+        jpeg: bool,
+        reply: std::sync::mpsc::SyncSender<String>,
+    },
+    DownloadUrl {
+        url: String,
+        filename: String,
+    },
+    OpenDownloadsFolder,
     SetActionBadge {
         ext_id: String,
         tab_id: Option<u64>,
@@ -355,10 +364,11 @@ impl ExtBridge {
     /// Generates the self-contained `__ferrum_chrome_shim.js` injected into both MV3 Service Workers
     /// and Extension Popups/Options pages so `chrome.tabs`, `chrome.scripting`, `chrome.alarms`,
     /// `chrome.windows`, and `chrome.action` work seamlessly in Ferrum!
-    pub fn build_shim_js(&self, ferrum_ext_id: &str) -> String {
+    pub fn build_shim_js(&self, ferrum_ext_id: &str, is_firefox: bool) -> String {
         let base_json = serde_json::to_string(&self.base_url()).unwrap_or_else(|_| "\"\"".into());
         let token_json = serde_json::to_string(&self.token).unwrap_or_else(|_| "\"\"".into());
         let ext_json = serde_json::to_string(ferrum_ext_id).unwrap_or_else(|_| "\"\"".into());
+        let ff_flag = if is_firefox { "true" } else { "false" };
 
         format!(
             r##"/* Ferrum Native Chrome Extension API Bridge (tabs, scripting, alarms, windows, action) */
@@ -444,10 +454,11 @@ impl ExtBridge {
 
   const rawChrome = G.chrome || {{}};
 
-  // Track mapping between Chromium WebView2 native tab IDs (seen in content-script sender.tab.id)
-  // and Ferrum tab IDs/URLs so Widilo, ABP, AdBlock, etc. match ports & badges seamlessly!
+  // Track bidirectional mapping between Chromium WebView2 native tab IDs (seen in content-script sender.tab.id)
+  // and Ferrum tab IDs/URLs so tabs.sendMessage, tabs.connect, action.onClicked & badges work 100% natively!
   const nativeTabIdByUrl = new Map();
   const ferrumTabIdByNative = new Map();
+  const nativeTabIdByFerrum = new Map();
   let lastSeenNativeTabId = null;
 
   function recordSenderTab(sender) {{
@@ -465,6 +476,14 @@ impl ExtBridge {
     if (tid == null) return null;
     const n = Number(tid);
     return ferrumTabIdByNative.has(n) ? ferrumTabIdByNative.get(n) : n;
+  }}
+
+  function toNativeTabId(tid) {{
+    if (tid == null) return lastSeenNativeTabId;
+    const n = Number(tid);
+    if (ferrumTabIdByNative.has(n)) return n;
+    if (nativeTabIdByFerrum.has(n)) return nativeTabIdByFerrum.get(n);
+    return lastSeenNativeTabId != null ? lastSeenNativeTabId : n;
   }}
 
   function parseBadgeColor(color) {{
@@ -489,7 +508,9 @@ impl ExtBridge {
         const arr = Array.isArray(r) ? r : [];
         for (const t of arr) {{
           if (t && t.url && nativeTabIdByUrl.has(t.url)) {{
-            ferrumTabIdByNative.set(nativeTabIdByUrl.get(t.url), t.id);
+            const nid = nativeTabIdByUrl.get(t.url);
+            ferrumTabIdByNative.set(nid, t.id);
+            nativeTabIdByFerrum.set(t.id, nid);
           }}
         }}
         return arr;
@@ -522,10 +543,39 @@ impl ExtBridge {
       return wrapAsync(rpc('tabs.remove', {{ tabIds: ids }}), cb);
     }},
     sendMessage(tabId, message, options, cb) {{
-      if (typeof options === 'function') {{ cb = options; options = {{}}; }}
-      return wrapAsync(rpc('tabs.sendMessage', {{ tabId: toFerrumTabId(tabId), message }}), cb);
+      if (typeof options === 'function') {{ cb = options; options = undefined; }}
+      const nativeId = toNativeTabId(tabId);
+      const p = (async () => {{
+        // Try Chromium's native content-script message channel FIRST so extensions like Chrome Capture,
+        // iGraal, uBlock Element Picker & Dark Reader receive real responses from their isolated world!
+        if (rawChrome.tabs && typeof rawChrome.tabs.sendMessage === 'function' && nativeId != null) {{
+          try {{
+            const nativeRes = await new Promise((resolve, reject) => {{
+              try {{
+                const done = (r) => {{
+                  if (rawChrome.runtime && rawChrome.runtime.lastError) reject(rawChrome.runtime.lastError);
+                  else resolve(r);
+                }};
+                if (options !== undefined) rawChrome.tabs.sendMessage(nativeId, message, options, done);
+                else rawChrome.tabs.sendMessage(nativeId, message, done);
+              }} catch(err) {{ reject(err); }}
+            }});
+            return nativeRes;
+          }} catch(_) {{}}
+        }}
+        return rpc('tabs.sendMessage', {{ tabId: toFerrumTabId(tabId), message }});
+      }})();
+      return wrapAsync(p, cb);
     }},
     connect(tabId, connectInfo) {{
+      const nativeId = toNativeTabId(tabId);
+      if (rawChrome.tabs && typeof rawChrome.tabs.connect === 'function' && nativeId != null) {{
+        try {{
+          return connectInfo !== undefined
+            ? rawChrome.tabs.connect(nativeId, connectInfo)
+            : rawChrome.tabs.connect(nativeId);
+        }} catch(_) {{}}
+      }}
       return {{
         name: (connectInfo && connectInfo.name) || '',
         onMessage: makeEvent(),
@@ -534,11 +584,14 @@ impl ExtBridge {
         disconnect() {{}}
       }};
     }},
-    captureVisibleTab(_winId, _opts, cb) {{
-      if (typeof _winId === 'function') {{ cb = _winId; }}
-      else if (typeof _opts === 'function') {{ cb = _opts; }}
-      return wrapAsync(Promise.resolve(''), cb);
+    captureVisibleTab(winId, opts, cb) {{
+      if (typeof winId === 'function') {{ cb = winId; opts = {{}}; }}
+      else if (typeof winId === 'object' && winId !== null) {{ cb = opts; opts = winId; }}
+      else if (typeof opts === 'function') {{ cb = opts; opts = {{}}; }}
+      const fmt = (opts && opts.format === 'jpeg') ? 'jpeg' : 'png';
+      return wrapAsync(rpc('tabs.captureVisibleTab', {{ format: fmt }}).then(u => (typeof u === 'string' ? u : '')), cb);
     }},
+    MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND: 2,
     goBack(_tabId, cb) {{ if (typeof _tabId === 'function') cb = _tabId; return wrapAsync(Promise.resolve(), cb); }},
     goForward(_tabId, cb) {{ if (typeof _tabId === 'function') cb = _tabId; return wrapAsync(Promise.resolve(), cb); }},
     duplicate(tabId, cb) {{ return wrapAsync(rpc('tabs.get', {{ tabId: toFerrumTabId(tabId) }}), cb); }},
@@ -944,6 +997,23 @@ impl ExtBridge {
   }});
   const commandsApi = mergeNative(rawChrome.commands, {{ getAll(cb) {{ return wrapAsync(Promise.resolve([]), cb); }}, onCommand: makeEvent() }});
   const offscreenApi = mergeNative(rawChrome.offscreen, {{
+    Reason: {{
+      TESTING: 'TESTING',
+      AUDIO_PLAYBACK: 'AUDIO_PLAYBACK',
+      IFRAME_SCRIPTING: 'IFRAME_SCRIPTING',
+      DOM_SCRAPING: 'DOM_SCRAPING',
+      BLOBS: 'BLOBS',
+      DOM_PARSER: 'DOM_PARSER',
+      USER_MEDIA: 'USER_MEDIA',
+      DISPLAY_MEDIA: 'DISPLAY_MEDIA',
+      WEB_RTC: 'WEB_RTC',
+      CLIPBOARD: 'CLIPBOARD',
+      LOCAL_STORAGE: 'LOCAL_STORAGE',
+      WORKERS: 'WORKERS',
+      BATTERY_STATUS: 'BATTERY_STATUS',
+      MATCH_MEDIA: 'MATCH_MEDIA',
+      GEOLOCATION: 'GEOLOCATION'
+    }},
     hasDocument(cb) {{ return wrapAsync(Promise.resolve(false), cb); }},
     createDocument(_p, cb) {{ if (typeof _p === 'function') cb = _p; return wrapAsync(Promise.resolve(), cb); }},
     closeDocument(cb) {{ return wrapAsync(Promise.resolve(), cb); }}
@@ -1279,11 +1349,17 @@ impl ExtBridge {
   }});
 
   const downloadsApi = mergeNative(rawChrome.downloads, {{
-    download(_opts, cb) {{ return wrapAsync(Promise.resolve(0), cb); }},
+    download(opts, cb) {{
+      const u = (opts && typeof opts.url === 'string') ? opts.url : '';
+      const fn = (opts && typeof opts.filename === 'string') ? opts.filename : '';
+      return wrapAsync(rpc('downloads.download', {{ url: u, filename: fn }}).then(id => Number(id) || 1), cb);
+    }},
     search(_q, cb) {{ if (typeof _q === 'function') cb = _q; return wrapAsync(Promise.resolve([]), cb); }},
     pause(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
     resume(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
     cancel(_id, cb) {{ return wrapAsync(Promise.resolve(), cb); }},
+    show(_id) {{ rpc('downloads.showDefaultFolder', {{}}); }},
+    showDefaultFolder() {{ rpc('downloads.showDefaultFolder', {{}}); }},
     onCreated: makeEvent(),
     onChanged: makeEvent(),
     onErased: makeEvent()
@@ -1344,6 +1420,17 @@ impl ExtBridge {
       }}
     }},
     {{
+      ContextType: {{
+        TAB: 'TAB',
+        POPUP: 'POPUP',
+        BACKGROUND: 'BACKGROUND',
+        OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT',
+        SIDE_PANEL: 'SIDE_PANEL'
+      }},
+      getContexts(_filter, cb) {{
+        if (typeof _filter === 'function') cb = _filter;
+        return wrapAsync(Promise.resolve([]), cb);
+      }},
       connectNative(appName) {{
         const onDisconnect = makeEvent();
         const port = {{
@@ -1438,11 +1525,10 @@ impl ExtBridge {
   }});
 
   try {{ Object.defineProperty(G, 'chrome', {{ value: chromeProxy, configurable: true, writable: true }}); }} catch(_) {{}}
-  // IMPORTANT: NEVER invent `globalThis.browser` when it does not already exist on Chromium!
-  // Extensions using Mozilla's `webextension-polyfill` (Adblock Plus, AdBlock, Dark Reader, etc.)
-  // check `if (!globalThis.browser?.runtime?.id)` to wrap `chrome.*` into Promise-based `browser.*`.
-  // Only wrap `G.browser` if the runtime natively provided it already.
-  if (typeof G.browser !== 'undefined' && G.browser) {{
+  // IMPORTANT: NEVER invent `globalThis.browser` for Chrome extensions (preserves webextension-polyfill!).
+  // For Mozilla Firefox Add-ons (.xpi / addons.mozilla.org), expose `globalThis.browser = chromeProxy`!
+  const IS_FIREFOX_ADDON = {is_firefox};
+  if ((typeof G.browser !== 'undefined' && G.browser) || IS_FIREFOX_ADDON) {{
     try {{ Object.defineProperty(G, 'browser', {{ value: chromeProxy, configurable: true, writable: true }}); }} catch(_) {{}}
   }}
 }})(typeof globalThis !== 'undefined' ? globalThis : self);
@@ -1450,6 +1536,7 @@ impl ExtBridge {
             base = base_json,
             token = token_json,
             ext_id = ext_json,
+            is_firefox = ff_flag,
         )
     }
 }
@@ -1700,6 +1787,39 @@ fn handle_http_conn<F>(
             let message = params.get("message").cloned().unwrap_or(Value::Null);
             on_cmd(ExtBridgeCmd::SendMessageToTab { tab_id, message });
             json!(null)
+        }
+        "tabs.captureVisibleTab" => {
+            let jpeg = params
+                .get("format")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("jpeg"))
+                .unwrap_or(false);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            on_cmd(ExtBridgeCmd::CaptureVisibleTab { jpeg, reply: tx });
+            let data_url = rx
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap_or_default();
+            json!(data_url)
+        }
+        "downloads.download" => {
+            let url = params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let filename = params
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !url.is_empty() {
+                on_cmd(ExtBridgeCmd::DownloadUrl { url, filename });
+            }
+            json!(1)
+        }
+        "downloads.showDefaultFolder" => {
+            on_cmd(ExtBridgeCmd::OpenDownloadsFolder);
+            json!(true)
         }
         "scripting.executeScript" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_u64());
@@ -1968,8 +2088,14 @@ mod tests {
         assert_eq!(reloaded.load(Ordering::Relaxed), 42);
 
         // Verify shim preserves webextension-polyfill compatibility (never unconditionally creates globalThis.browser)
-        let shim = bridge.build_shim_js("test-ext");
-        assert!(shim.contains("if (typeof G.browser !== 'undefined' && G.browser)"));
+        let shim = bridge.build_shim_js("test-ext", false);
+        assert!(shim.contains("if ((typeof G.browser !== 'undefined' && G.browser) || IS_FIREFOX_ADDON)"));
+        assert!(shim.contains("IS_FIREFOX_ADDON = false"));
+        assert!(shim.contains("rawChrome.tabs.sendMessage"));
+        assert!(shim.contains("tabs.captureVisibleTab"));
+        assert!(shim.contains("downloads.download"));
+        let ff_shim = bridge.build_shim_js("ff-ext", true);
+        assert!(ff_shim.contains("IS_FIREFOX_ADDON = true"));
         assert!(shim.contains("overrideNative("));
         assert!(shim.contains("getAllFrames"));
         assert!(shim.contains("webRequest: webRequestApi"));

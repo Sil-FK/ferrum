@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,9 @@ use std::time::Instant;
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2DownloadOperation, ICoreWebView2Profile7, ICoreWebView2_13, ICoreWebView2_3,
-        ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
         COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
@@ -16,11 +19,13 @@ use webview2_com::{
         COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
     },
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-    BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    DownloadStartingEventHandler, NavigationCompletedEventHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    StateChangedEventHandler,
+    BytesReceivedChangedEventHandler, CapturePreviewCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+    NavigationCompletedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, StateChangedEventHandler,
 };
+use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_core::{Interface, HSTRING, PWSTR};
 use wry::{WebView, WebViewExtWindows};
 
@@ -894,6 +899,76 @@ pub fn cancel_all_downloads() {
         unsafe {
             let _ = op.Cancel();
         }
+    }
+}
+
+/// Captures a real pixel-perfect PNG or JPEG screenshot of a live WebView2 tab via
+/// `ICoreWebView2::CapturePreview` and returns it as a `data:image/...;base64,...` URL
+/// for `chrome.tabs.captureVisibleTab` (makes Chrome Capture & screenshot extensions work natively!).
+pub fn capture_tab_preview_data_url<F>(webview: &WebView, jpeg: bool, on_done: F)
+where
+    F: FnOnce(String) + 'static,
+{
+    let controller = webview.controller();
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(c) => c,
+        Err(_) => {
+            on_done(String::new());
+            return;
+        }
+    };
+    let stream_opt = unsafe { SHCreateMemStream(None) };
+    let Some(stream) = stream_opt else {
+        on_done(String::new());
+        return;
+    };
+    let stream_for_cb = stream.clone();
+    let mime = if jpeg { "image/jpeg" } else { "image/png" };
+    let fmt = if jpeg {
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG
+    } else {
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG
+    };
+    let mut cb = Some(on_done);
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+        let mut data_url = String::new();
+        if hr.is_ok() {
+            unsafe {
+                let mut stat = STATSTG::default();
+                if stream_for_cb.Stat(&mut stat, STATFLAG_NONAME).is_ok() {
+                    let size = (stat.cbSize as usize).min(24 * 1024 * 1024);
+                    if size > 0 {
+                        let _ = stream_for_cb.Seek(0, STREAM_SEEK_SET, None);
+                        let mut buf = vec![0u8; size];
+                        let mut total_read = 0usize;
+                        while total_read < size {
+                            let mut chunk = 0u32;
+                            let rem = (size - total_read).min(u32::MAX as usize) as u32;
+                            let r = stream_for_cb.Read(
+                                buf[total_read..].as_mut_ptr() as *mut core::ffi::c_void,
+                                rem,
+                                Some(&mut chunk),
+                            );
+                            if r.is_err() || chunk == 0 {
+                                break;
+                            }
+                            total_read += chunk as usize;
+                        }
+                        buf.truncate(total_read);
+                        if !buf.is_empty() {
+                            data_url = format!("data:{};base64,{}", mime, B64.encode(&buf));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = cb.take() {
+            f(data_url);
+        }
+        Ok(())
+    }));
+    if unsafe { core.CapturePreview(fmt, &stream, &handler) }.is_err() {
+        // Handler won't fire on immediate COM error
     }
 }
 
