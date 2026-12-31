@@ -419,6 +419,55 @@ pub fn build_core_tab_script(
     }}, true);
   }})();
 
+  // Passive YouTube SPA transient-error self-healer:
+  // If YouTube shows its transient first-load glitch ("Contenu indisponible, réessayez plus tard" /
+  // "This content isn't available, try again later") during SPA navigation, automatically perform a
+  // single clean reload per video ID (strictly once via sessionStorage — never loops on deleted videos!).
+  if (/(^|\.)youtube\.com$/i.test(location.hostname || '')) {{
+    (function() {{
+      const ERR_RE = /contenu indisponible|this content isn['’]t available|content unavailable|i[çc]erik kullan[ıi]lam[ıi]yor|contenido no disponible|inhalt nicht verf[üu]gbar/i;
+      let retryTimer = null;
+      function currentVideoId() {{
+        try {{
+          const u = new URL(location.href);
+          if (u.pathname === '/watch') return u.searchParams.get('v') || '';
+          const m = u.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{{6,}})/);
+          return m ? m[1] : '';
+        }} catch(_) {{ return ''; }}
+      }}
+      function checkYtPlayabilityError() {{
+        const vid = currentVideoId();
+        if (!vid) return;
+        const key = '__ferrum_yt_retry_' + vid;
+        try {{ if (sessionStorage.getItem(key)) return; }} catch(_) {{ return; }}
+        const el = document.querySelector('yt-playability-error-supported-renderers, #error-screen, .ytp-error-content-wrap');
+        if (!el) return;
+        const cs = window.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 40 || rect.height < 20) return;
+        const txt = (el.innerText || el.textContent || '').trim();
+        if (!txt || !ERR_RE.test(txt)) return;
+        try {{ sessionStorage.setItem(key, '1'); }} catch(_) {{}}
+        setTimeout(() => {{ try {{ location.replace(location.href); }} catch(_) {{ location.reload(); }} }}, 140);
+      }}
+      function scheduleCheck() {{
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(checkYtPlayabilityError, 260);
+      }}
+      const startObs = () => {{
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        const mo = new MutationObserver(scheduleCheck);
+        mo.observe(root, {{ childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'style', 'class'] }});
+        scheduleCheck();
+      }};
+      window.addEventListener('yt-navigate-finish', scheduleCheck);
+      if (document.body) startObs();
+      else document.addEventListener('DOMContentLoaded', startObs, {{ once: true }});
+    }})();
+  }}
+
   // =========================================================================
   // 2. FERRUM TRANSLATE — 100% TRUSTED-TYPES-SAFE + SHADOW-DOM FULL-PAGE ENGINE
   // =========================================================================

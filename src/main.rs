@@ -718,6 +718,18 @@ impl BrowserState {
         let ext_bridge = ExtBridge::start(move |cmd| {
             let _ = proxy.send_event(BrowserEvent::ExtBridgeCommand(cmd));
         });
+        let mut config = config;
+        // One-time automatic multi-adblocker conflict resolution (keeps the best modern blocker, e.g. uBlock Origin Lite,
+        // and disables conflicting duplicates like obsolete youBlock Lite / stacked Adblock Plus that break YouTube!).
+        let dedup_marker = config::data_dir().join(".adblock_dedup_v1");
+        if !dedup_marker.exists() {
+            let disabled = extensions.resolve_adblock_conflicts();
+            if disabled.iter().any(|(id, _, _)| id == "ferrum-adblock") {
+                config.adblock_enabled = false;
+                config.save();
+            }
+            let _ = std::fs::write(&dedup_marker, "1");
+        }
         // Patch all active extensions in extensions_active/ with this session's live Chrome API bridge
         // BEFORE WebView2 initializes and loads extensions_active/!
         extensions.apply_bridge_to_all_active(&ext_bridge);
