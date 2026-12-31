@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-browser"
-version = "2.1.7"
+version = "2.1.8"
 edition = "2021"
 default-run = "ferrum-browser"
 authors = ["Sil-FK"]

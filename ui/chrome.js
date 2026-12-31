@@ -533,7 +533,7 @@
     active_profile_id: 'default',
     active_profile: null,
     update: {
-      current_version: '2.1.7',
+      current_version: '2.1.8',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -2709,7 +2709,15 @@
       if (hasNativePopup) measureAndSyncExtPopup(null);
     }
     else if (activeSidePanel === 'extensions') {
+      const adblockConflicts = (state.extensions || []).filter(e => e.enabled && (e.id === 'ferrum-adblock' || /ublock|youblock|adblock|adguard|ghostery/i.test(e.name || '')));
       box.innerHTML = `
+        ${adblockConflicts.length >= 2 ? `
+          <div style="background:rgba(245,158,11,0.13);border:1px solid rgba(245,158,11,0.45);border-radius:10px;padding:10px 11px;margin-bottom:10px;font-size:12px;line-height:1.45;">
+            <div style="font-weight:700;color:#b45309;margin-bottom:4px;">⚠️ ${adblockConflicts.length} bloqueurs actifs en même temps</div>
+            <div style="color:var(--text-secondary);margin-bottom:8px;">Empiler plusieurs bloqueurs provoque l'erreur YouTube <em>« Contenu indisponible »</em>.</div>
+            <button class="btn btn-primary btn-sm" id="sp-fix-yt-conflict" style="width:100%;">⚡ Corriger les conflits YouTube</button>
+          </div>
+        ` : ''}
         <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
           Clique sur l'épingle pour afficher ou masquer une extension dans la barre du haut.
         </div>
@@ -2730,10 +2738,14 @@
           </div>
         `).join('')}
         <div class="menu-divider"></div>
+        <button class="menu-item" id="sp-repair-yt"><span class="menu-item-left">${ic('play')}<span>Réparer la lecture YouTube</span></span></button>
         <button class="menu-item" id="sp-open-ext"><span class="menu-item-left">${ic('settings')}<span>Gérer les extensions</span></span></button>
         <button class="menu-item" id="sp-import-chrome"><span class="menu-item-left">${ic('google')}<span>Importer depuis Google Chrome</span></span></button>
         <button class="menu-item" id="sp-load-ext"><span class="menu-item-left">${ic('folder')}<span>Charger un dossier local</span></span></button>
       `;
+      const spFixBtn = box.querySelector('#sp-fix-yt-conflict');
+      if (spFixBtn) spFixBtn.onclick = () => { ipc('repair_youtube_playback'); closeSidePanel(); };
+      box.querySelector('#sp-repair-yt').onclick = () => { ipc('repair_youtube_playback'); closeSidePanel(); };
       box.querySelector('#sp-open-ext').onclick = () => { ipc('new_tab', { url: 'ferrum://extensions' }); closeSidePanel(); };
       box.querySelector('#sp-load-ext').onclick = () => ipc('install_extension_folder');
       box.querySelector('#sp-import-chrome').onclick = () => ipc('import_chrome_extensions');
@@ -3267,6 +3279,7 @@
   }
 
   function renderExtensionsPage(vp) {
+    const adblockConflicts = (state.extensions || []).filter(e => e.enabled && (e.id === 'ferrum-adblock' || /ublock|youblock|adblock|adguard|ghostery/i.test(e.name || '')));
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">
@@ -3276,11 +3289,24 @@
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-primary" id="ext-open-store">${ic('globe', 'ic ic-sm')} Ouvrir le Chrome Web Store</button>
+            <button class="btn" id="ext-repair-yt">${ic('play', 'ic ic-sm')} Réparer YouTube</button>
             <button class="btn" id="ext-import-chrome">${ic('google', 'ic ic-sm')} Importer depuis Chrome</button>
             <button class="btn" id="ext-install">${ic('folder', 'ic ic-sm')} Dossier local</button>
             <button class="btn" id="ext-reload">${ic('reload', 'ic ic-sm')}</button>
           </div>
         </div>
+
+        ${adblockConflicts.length >= 2 ? `
+          <div class="card" style="border:1px solid rgba(245,158,11,0.5);background:rgba(245,158,11,0.09);display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:240px;">
+              <div style="font-weight:700;font-size:14px;color:#b45309;margin-bottom:4px;">⚠️ Conflit détecté : ${adblockConflicts.length} bloqueurs de pub activés en même temps</div>
+              <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+                Actifs : <strong>${adblockConflicts.map(e => esc(e.name)).join(' + ')}</strong>. Utiliser plusieurs bloqueurs simultanément déclenche l'erreur YouTube <em>« Contenu indisponible, réessayez plus tard »</em>. Garde un seul bloqueur moderne.
+              </div>
+            </div>
+            <button class="btn btn-primary" id="ext-fix-yt-conflicts">⚡ Corriger en 1 clic &amp; recharger YouTube</button>
+          </div>
+        ` : ''}
 
         <div class="card">
           <div class="card-title">${ic('download', 'ic ic-sm')} Télécharger directement une extension du Chrome Web Store</div>
@@ -3326,6 +3352,9 @@
       </div>
     `;
     vp.querySelector('#ext-open-store').onclick = () => ipc('new_tab', { url: 'https://chromewebstore.google.com' });
+    vp.querySelector('#ext-repair-yt').onclick = () => ipc('repair_youtube_playback');
+    const fixYtBtn = vp.querySelector('#ext-fix-yt-conflicts');
+    if (fixYtBtn) fixYtBtn.onclick = () => ipc('repair_youtube_playback');
     vp.querySelector('#ext-import-chrome').onclick = () => ipc('import_chrome_extensions');
     vp.querySelector('#ext-install').onclick = () => ipc('install_extension_folder');
     vp.querySelector('#ext-reload').onclick = () => ipc('reload_extensions');
@@ -3518,7 +3547,7 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
-    const curVer = (state.update && state.update.current_version) || '2.1.7';
+    const curVer = (state.update && state.update.current_version) || '2.1.8';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">

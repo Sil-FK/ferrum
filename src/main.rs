@@ -2023,7 +2023,12 @@ impl BrowserState {
                 let _ = p_load.send_event(BrowserEvent::TabPageLoad(tab_id, ev, loaded_url));
             })
             .with_navigation_handler(move |nav_url| {
-                if *adblock_flag.read().unwrap() && adblocker.should_block_url(&nav_url) {
+                let lower = nav_url.to_ascii_lowercase();
+                let is_media_host = lower.contains("youtube.com/")
+                    || lower.contains("youtu.be/")
+                    || lower.contains("googlevideo.com/")
+                    || lower.contains("twitch.tv/");
+                if !is_media_host && *adblock_flag.read().unwrap() && adblocker.should_block_url(&nav_url) {
                     let _ = p_nav.send_event(BrowserEvent::TabAdBlocked(tab_id));
                     return false;
                 }
@@ -5784,6 +5789,48 @@ fn handle_chrome_ipc(
                     );
                 }
             }
+        }
+        "repair_youtube_playback" => {
+            let disabled = state.extensions.resolve_adblock_conflicts();
+            for (eid, rt_id, _) in &disabled {
+                if eid == "ferrum-adblock" {
+                    state.config.adblock_enabled = false;
+                    *state.adblock_flag.write().unwrap() = false;
+                    state.config.save();
+                } else if !rt_id.is_empty() {
+                    state.active_native_runtime_ids.remove(rt_id);
+                    native_ext::set_native_extension_enabled(chrome_webview, rt_id, false);
+                }
+                if state.popup_ext_id.as_deref() == Some(eid.as_str()) {
+                    state.close_extension_popup();
+                }
+            }
+            // Purge stale YouTube CacheStorage / ServiceWorker / SessionStorage on all open YouTube tabs & reload
+            // (preserves Google login cookies and saved passwords!).
+            let yt_reset_js = r#"(async()=>{try{if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){const regs=await navigator.serviceWorker.getRegistrations();for(const r of regs){try{await r.unregister();}catch(_){}}}if(window.caches&&caches.keys){const ks=await caches.keys();for(const k of ks){try{await caches.delete(k);}catch(_){}}}try{sessionStorage.clear();}catch(_){}}catch(_){}setTimeout(()=>{try{location.reload();}catch(_){}},120);})();"#;
+            let mut reloaded_yt = 0usize;
+            for tab in &state.tabs {
+                let u = tab.url.to_ascii_lowercase();
+                if u.contains("youtube.com") || u.contains("youtu.be") {
+                    if let Some(ref wv) = tab.webview {
+                        let _ = wv.evaluate_script(yt_reset_js);
+                        reloaded_yt += 1;
+                    }
+                }
+            }
+            state.sync_webview_bounds_and_visibility(window, chrome_webview);
+            state.push_state(chrome_webview);
+            let msg_toast = if !disabled.is_empty() {
+                format!(
+                    "YouTube réparé : {} bloqueur(s) en conflit désactivé(s) !",
+                    disabled.len()
+                )
+            } else if reloaded_yt > 0 {
+                "Cache YouTube nettoyé et page rechargée !".to_string()
+            } else {
+                "Aucun conflit de bloqueur détecté — prêt pour YouTube !".to_string()
+            };
+            state.push_toast(chrome_webview, &msg_toast);
         }
         "toggle_extension_pin" => {
             if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {

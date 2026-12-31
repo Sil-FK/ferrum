@@ -1,8 +1,8 @@
 1 ICON "ferrum-icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,1,7,0
-PRODUCTVERSION 2,1,7,0
+FILEVERSION 2,1,8,0
+PRODUCTVERSION 2,1,8,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sil-FK\0"
             VALUE "FileDescription", "Ferrum - Navigateur rapide en Rust par Sil-FK\0"
-            VALUE "FileVersion", "2.1.7.0\0"
+            VALUE "FileVersion", "2.1.8.0\0"
             VALUE "InternalName", "Ferrum\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sil-FK\0"
             VALUE "OriginalFilename", "ferrum-browser.exe\0"
             VALUE "ProductName", "Ferrum\0"
-            VALUE "ProductVersion", "2.1.7\0"
+            VALUE "ProductVersion", "2.1.8\0"
         END
     END
     BLOCK "VarFileInfo"

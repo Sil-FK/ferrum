@@ -429,7 +429,8 @@ impl ExtensionManager {
         if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == id) {
             ext.enabled = !ext.enabled;
             let state = ext.enabled;
-            self.sync_active_dir();
+            // Do NOT delete extensions_active/<id> while WebView2 is alive (avoids Windows file-lock
+            // corruption and preserves ferrum-chrome-shim.js when toggling OFF -> ON!).
             self.save();
             return Some(state);
         }
@@ -449,9 +450,74 @@ impl ExtensionManager {
     pub fn set_enabled(&mut self, id: &str, enabled: bool) {
         if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == id) {
             ext.enabled = enabled;
-            self.sync_active_dir();
             self.save();
         }
+    }
+
+    /// Returns `(is_adblocker, priority_score)` for conflict resolution (higher score = preferred modern blocker).
+    fn adblock_priority(ext: &Extension) -> Option<u8> {
+        let lower = ext.name.to_ascii_lowercase();
+        let rid = ext.runtime_id.to_ascii_lowercase();
+        if rid == "ddkjiahejlhfcafbddmgiahcphecmpfh" || lower.contains("ublock origin lite") {
+            return Some(100);
+        }
+        if rid == "cjpalhdlnbpafiamejdnhcphjbkeiagm" || lower.contains("ublock origin") {
+            return Some(95);
+        }
+        if rid == "cfhdojbkjhnklbpkdaibdccddilifddb" || lower.contains("adblock plus") {
+            return Some(80);
+        }
+        if lower.contains("adguard") {
+            return Some(75);
+        }
+        if lower.contains("adblock") && !lower.contains("youblock") {
+            return Some(70);
+        }
+        if ext.id == "ferrum-adblock" {
+            return Some(50);
+        }
+        if rid == "olnnbookgkbboidijlhpdanghngbfiko" || lower.contains("youblock") {
+            return Some(20);
+        }
+        if lower.contains("ghostery") {
+            return Some(40);
+        }
+        None
+    }
+
+    /// Automatically resolves multi-adblocker conflicts (which trigger YouTube's "Contenu indisponible")
+    /// by keeping ONLY the single best modern adblocker enabled and disabling all conflicting duplicates.
+    /// Returns `(ext_id, runtime_id, name)` for every disabled extension so the caller can sync WebView2 live.
+    pub fn resolve_adblock_conflicts(&mut self) -> Vec<(String, String, String)> {
+        let mut active_blockers: Vec<(usize, u8)> = self
+            .extensions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ext)| {
+                if ext.enabled {
+                    Self::adblock_priority(ext).map(|prio| (idx, prio))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if active_blockers.len() <= 1 {
+            return Vec::new();
+        }
+        active_blockers.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let keep_idx = active_blockers[0].0;
+        let mut disabled = Vec::new();
+        for (idx, _) in active_blockers {
+            if idx != keep_idx {
+                let ext = &mut self.extensions[idx];
+                ext.enabled = false;
+                disabled.push((ext.id.clone(), ext.runtime_id.clone(), ext.name.clone()));
+            }
+        }
+        if !disabled.is_empty() {
+            self.save();
+        }
+        disabled
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
@@ -947,6 +1013,16 @@ impl ExtensionManager {
         if !force_fresh && self.is_active_folder_healthy(id) {
             return Some(self.active_folder_for(id));
         }
+        // If canonical active folder exists & passes integrity check but only lacks the shim,
+        // patch ferrum-chrome-shim.js in-place so existing WebView2 registrations stay 100% patched!
+        let canonical = self.active_folder_for(id);
+        if !force_fresh && Self::verify_unpacked_extension_integrity(&canonical) {
+            let shim = bridge.build_shim_js(&ext.id);
+            patch_active_extension_folder(&canonical, &shim);
+            if self.is_active_folder_healthy(id) {
+                return Some(canonical);
+            }
+        }
         let src = Self::resolve_valid_source_folder(&ext.source_dir, &ext.runtime_id, &ext.id)?;
         let active_root = Self::active_extensions_dir();
         let base_name = sanitize_folder_name(id);
@@ -1397,6 +1473,8 @@ function ferrumInjectCSS(id, css){
             }
             let matches_json = serde_json::to_string(&ext.matches)
                 .unwrap_or_else(|_| "[\"<all_urls>\"]".to_string());
+            let excludes_json = serde_json::to_string(&ext.exclude_matches)
+                .unwrap_or_else(|_| "[]".to_string());
             let id_json = serde_json::to_string(&ext.id).unwrap_or_else(|_| "\"ext\"".to_string());
             let css_json =
                 serde_json::to_string(&ext.css_code).unwrap_or_else(|_| "\"\"".to_string());
@@ -1404,8 +1482,10 @@ function ferrumInjectCSS(id, css){
                 r#"
 try {{
   const __matches = {matches_json};
+  const __excludes = {excludes_json};
   const __href = window.location.href || '';
-  if (__matches.length === 0 || __matches.some(p => ferrumMatchPattern(p, __href))) {{
+  const __isExcluded = __excludes.length > 0 && __excludes.some(p => ferrumMatchPattern(p, __href));
+  if (!__isExcluded && (__matches.length === 0 || __matches.some(p => ferrumMatchPattern(p, __href)))) {{
     ferrumInjectCSS({id_json}, {css_json});
     (function(){{
       {js_code}
@@ -1414,6 +1494,7 @@ try {{
 }} catch(err) {{ console.warn('[Ferrum Ext]', {id_json}, err); }}
 "#,
                 matches_json = matches_json,
+                excludes_json = excludes_json,
                 id_json = id_json,
                 css_json = css_json,
                 js_code = ext.js_code
@@ -1496,7 +1577,11 @@ ins.adsbygoogle, .adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*
                 builtin: true,
                 source_dir: String::new(),
                 matches: vec!["<all_urls>".to_string()],
-                exclude_matches: Vec::new(),
+                exclude_matches: vec![
+                    "*://*.youtube.com/*".to_string(),
+                    "*://youtube.com/*".to_string(),
+                    "*://youtu.be/*".to_string(),
+                ],
                 css_code: r#"
 #onetrust-banner-sdk, #didomi-host, .didomi-popup-container, #CybotCookiebotDialog,
 .fc-consent-root, .qc-cmp2-container, [id*="cookie-banner"], [class*="cookie-banner"],
