@@ -532,8 +532,9 @@
     profiles: [],
     active_profile_id: 'default',
     active_profile: null,
+    favicon_cache: {},
     update: {
-      current_version: '2.2.1',
+      current_version: '2.2.2',
       repo_url: 'https://github.com/Sil-FK/ferrum',
       status: 'idle',
       available: null,
@@ -589,15 +590,124 @@
       .replace(/'/g, '&#39;');
   }
 
-  function faviconUrl(rawUrl) {
+  const isVhostUi = (window.location.protocol === 'https:' && window.location.hostname === 'ferrum.ui');
+  const requestedFavHosts = new Set();
+
+  function faviconHostOf(rawUrl) {
     try {
       const u = new URL(rawUrl);
       if (u.protocol === 'http:' || u.protocol === 'https:') {
-        return 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(u.hostname) + '&sz=64';
+        return (u.hostname || '').toLowerCase();
       }
     } catch (_) {}
     return '';
   }
+
+  function faviconUrl(rawUrl) {
+    const host = faviconHostOf(rawUrl);
+    if (!host) return '';
+    if (isVhostUi && state.favicon_cache && state.favicon_cache[host]) {
+      return state.favicon_cache[host];
+    }
+    if (!requestedFavHosts.has(host)) {
+      requestedFavHosts.add(host);
+      ipc('cache_favicon', { host });
+    }
+    return 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(host) + '&sz=64';
+  }
+
+  function favMonogramColor(host) {
+    const palette = ['#1a73e8', '#d93025', '#188038', '#e37400', '#9334e6', '#007b83', '#c5221f', '#3c4043'];
+    let h = 0;
+    for (let i = 0; i < host.length; i++) h = ((h * 31) + host.charCodeAt(i)) >>> 0;
+    return palette[h % palette.length];
+  }
+
+  function faviconImgHtml(rawUrl, label, sizePx = 14, extraStyle = '') {
+    const host = faviconHostOf(rawUrl);
+    if (!host) return '';
+    const src = faviconUrl(rawUrl);
+    const stage = (isVhostUi && src.startsWith('favicons/')) ? 0 : 1;
+    const rawLbl = String(label || host.replace(/^www\./, '') || '?').trim();
+    const letter = (rawLbl[0] || '?').toUpperCase();
+    return `<img src="${esc(src)}" draggable="false" referrerpolicy="no-referrer" data-fav-host="${esc(host)}" data-fav-stage="${stage}" data-fav-label="${esc(letter)}" data-fav-size="${sizePx}"${extraStyle ? ` data-fav-style="${esc(extraStyle)}" style="${extraStyle}"` : ''} onerror="window.__ferrumFavErr(this)" />`;
+  }
+
+  window.__ferrumFavErr = function (img) {
+    if (!img || !img.dataset) return;
+    const host = img.dataset.favHost || '';
+    const stage = parseInt(img.dataset.favStage || '1', 10);
+    if (!host) {
+      img.style.display = 'none';
+      return;
+    }
+    if (!requestedFavHosts.has(host)) {
+      requestedFavHosts.add(host);
+      ipc('cache_favicon', { host });
+    }
+    if (stage < 1) {
+      img.dataset.favStage = '1';
+      img.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(host) + '&sz=64';
+      return;
+    }
+    if (stage === 1) {
+      img.dataset.favStage = '2';
+      img.src = 'https://icons.duckduckgo.com/ip3/' + encodeURIComponent(host) + '.ico';
+      return;
+    }
+    if (stage === 2) {
+      img.dataset.favStage = '3';
+      img.src = 'https://' + host + '/favicon.ico';
+      return;
+    }
+    const sz = parseInt(img.dataset.favSize || '14', 10) || 14;
+    const letter = img.dataset.favLabel || host[0].toUpperCase();
+    const badge = document.createElement('span');
+    badge.className = 'fav-monogram';
+    badge.dataset.favHost = host;
+    badge.dataset.favSize = String(sz);
+    badge.dataset.favLabel = letter;
+    if (img.dataset.favStyle) badge.dataset.favStyle = img.dataset.favStyle;
+    badge.style.width = sz + 'px';
+    badge.style.height = sz + 'px';
+    badge.style.fontSize = Math.max(8, Math.round(sz * 0.62)) + 'px';
+    badge.style.background = favMonogramColor(host);
+    badge.textContent = letter;
+    if (img.parentNode) img.parentNode.replaceChild(badge, img);
+  };
+
+  window.__ferrumFaviconCached = function (host, relPath) {
+    if (!host || !relPath) return;
+    if (!state.favicon_cache) state.favicon_cache = {};
+    state.favicon_cache[host] = relPath;
+    if (!isVhostUi) return;
+    document.querySelectorAll('[data-fav-host]').forEach((el) => {
+      if (el.dataset.favHost !== host) return;
+      if (el.tagName === 'IMG') {
+        const curSrc = el.getAttribute('src') || '';
+        if (!curSrc.startsWith('favicons/') || !el.complete || el.naturalWidth === 0 || el.style.display === 'none') {
+          el.style.display = '';
+          el.dataset.favStage = '0';
+          el.src = relPath;
+        }
+      } else if (el.classList.contains('fav-monogram')) {
+        const img = document.createElement('img');
+        img.src = relPath;
+        img.draggable = false;
+        img.referrerPolicy = 'no-referrer';
+        img.dataset.favHost = host;
+        img.dataset.favStage = '0';
+        img.dataset.favLabel = el.dataset.favLabel || host[0].toUpperCase();
+        img.dataset.favSize = el.dataset.favSize || '14';
+        if (el.dataset.favStyle) {
+          img.dataset.favStyle = el.dataset.favStyle;
+          img.setAttribute('style', el.dataset.favStyle);
+        }
+        img.onerror = function () { window.__ferrumFavErr(this); };
+        if (el.parentNode) el.parentNode.replaceChild(img, el);
+      }
+    });
+  };
 
   function domainOf(rawUrl) {
     try { return new URL(rawUrl).hostname.replace(/^www\./, ''); }
@@ -918,9 +1028,9 @@
       const route = tab.url.split('?')[0];
       return { key: 'int:' + route, html: `<div class="tab-favicon">${internalIcon(tab.url)}</div>` };
     }
-    const fav = faviconUrl(tab.url);
-    if (fav) {
-      return { key: 'fav:' + fav, html: `<div class="tab-favicon"><img src="${esc(fav)}" draggable="false" onerror="this.style.display='none'" /></div>` };
+    const favImg = faviconImgHtml(tab.url, tab.title, 16);
+    if (favImg) {
+      return { key: 'fav:' + faviconHostOf(tab.url), html: `<div class="tab-favicon">${favImg}</div>` };
     }
     return { key: 'globe', html: `<div class="tab-favicon">${ic('globe', 'ic ic-sm')}</div>` };
   }
@@ -1089,8 +1199,8 @@
       if (st.rowEl) st.rowEl.classList.add('bm-drag-source');
       const ghost = document.getElementById('bm-drag-ghost');
       if (ghost) {
-        const fav = faviconUrl(st.url);
-        ghost.innerHTML = `${fav ? `<img src="${esc(fav)}" onerror="this.style.display='none'"/>` : ic('star', 'ic ic-sm')}<span>${esc(st.title)}</span>`;
+        const favImg = faviconImgHtml(st.url, st.title, 14);
+        ghost.innerHTML = `${favImg || ic('star', 'ic ic-sm')}<span>${esc(st.title)}</span>`;
         ghost.classList.remove('hidden');
       }
     }
@@ -2022,8 +2132,8 @@
       btn.className = 'bm-item bm-draggable';
       btn.dataset.bmId = b.id;
       btn.title = b.title + '\nGlisser pour déplacer • Clic droit pour renommer ou modifier';
-      const fav = faviconUrl(b.url);
-      btn.innerHTML = `${fav ? `<img src="${esc(fav)}" draggable="false" onerror="this.style.display='none'"/>` : ic('star', 'ic ic-sm')}<span>${esc(b.title)}</span>`;
+      const favImg = faviconImgHtml(b.url, b.title, 14);
+      btn.innerHTML = `${favImg || ic('star', 'ic ic-sm')}<span>${esc(b.title)}</span>`;
       btn.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
         dragBmState = {
@@ -2490,10 +2600,10 @@
         res.innerHTML = `
           <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin:4px 0 8px;">Onglets ouverts (${openMatches.length})</div>
           ${openMatches.map(t => {
-            const fav = faviconUrl(t.url);
+            const favImg = faviconImgHtml(t.url, t.title, 16, 'width:16px;height:16px;');
             return `
               <div class="list-row ts-open-row" data-id="${t.id}" style="cursor:pointer;${t.id === state.active_tab_id ? 'border-color:var(--accent);' : ''}">
-                <div class="ext-icon" style="width:28px;height:28px;">${fav ? `<img src="${esc(fav)}" style="width:16px;height:16px;" onerror="this.style.display='none'"/>` : internalIcon(t.url)}</div>
+                <div class="ext-icon" style="width:28px;height:28px;">${favImg || internalIcon(t.url)}</div>
                 <div class="list-main">
                   <div class="list-title">${esc(t.title)}</div>
                   <div class="list-sub">${esc(domainOf(t.url) || t.url)}</div>
@@ -2505,10 +2615,10 @@
 
           <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin:14px 0 8px;">Récemment fermés (${closedMatches.length})</div>
           ${closedMatches.length ? closedMatches.map(c => {
-            const fav = faviconUrl(c.url);
+            const favImg = faviconImgHtml(c.url, c.title, 16, 'width:16px;height:16px;');
             return `
               <div class="list-row ts-closed-row" data-url="${esc(c.url)}" style="cursor:pointer;">
-                <div class="ext-icon" style="width:28px;height:28px;">${fav ? `<img src="${esc(fav)}" style="width:16px;height:16px;" onerror="this.style.display='none'"/>` : ic('globe', 'ic ic-sm')}</div>
+                <div class="ext-icon" style="width:28px;height:28px;">${favImg || ic('globe', 'ic ic-sm')}</div>
                 <div class="list-main">
                   <div class="list-title">${esc(c.title || domainOf(c.url))}</div>
                   <div class="list-sub">${esc(domainOf(c.url))} • ${esc(relativeTime(c.closed_at))}</div>
@@ -2786,10 +2896,10 @@
         const items = hiddenList.filter(b => !ql || b.title.toLowerCase().includes(ql) || b.url.toLowerCase().includes(ql));
         const listEl = box.querySelector('#sp-ov-list');
         listEl.innerHTML = items.map(b => {
-          const fav = faviconUrl(b.url);
+          const favImg = faviconImgHtml(b.url, b.title, 15, 'width:15px;height:15px;');
           return `
             <div class="list-row bm-folder-row" data-bm-id="${esc(b.id)}" data-title="${esc(b.title)}" data-url="${esc(b.url)}" title="Glisser vers la barre de favoris ou cliquer pour ouvrir">
-              <div class="ext-icon" style="width:26px;height:26px;">${fav ? `<img src="${esc(fav)}" draggable="false" style="width:15px;height:15px;" onerror="this.style.display='none'"/>` : ic('star', 'ic ic-sm')}</div>
+              <div class="ext-icon" style="width:26px;height:26px;">${favImg || ic('star', 'ic ic-sm')}</div>
               <div class="list-main">
                 <div class="list-title">${esc(b.title)}</div>
                 <div class="list-sub">${esc(domainOf(b.url) || b.url)}</div>
@@ -2852,10 +2962,10 @@
           Glisse un favori vers la barre du haut pour le placer où tu veux.
         </div>
         ${state.bookmarks.map(b => {
-          const fav = faviconUrl(b.url);
+          const favImg = faviconImgHtml(b.url, b.title, 15, 'width:15px;height:15px;');
           return `
           <div class="list-row bm-folder-row" data-bm-id="${esc(b.id)}" data-title="${esc(b.title)}" data-url="${esc(b.url)}" title="Glisser vers la barre de favoris ou cliquer pour ouvrir">
-            <div class="ext-icon" style="width:26px;height:26px;">${fav ? `<img src="${esc(fav)}" draggable="false" style="width:15px;height:15px;" onerror="this.style.display='none'"/>` : ic('star', 'ic ic-sm')}</div>
+            <div class="ext-icon" style="width:26px;height:26px;">${favImg || ic('star', 'ic ic-sm')}</div>
             <div class="list-main">
               <div class="list-title">${esc(b.title)}</div>
               <div class="list-sub">${esc(domainOf(b.url) || b.url)}</div>
@@ -3037,13 +3147,13 @@
 
           <div class="shortcuts-grid">
             ${state.shortcuts.map(s => {
-              const fav = faviconUrl(s.url);
+              const favImg = faviconImgHtml(s.url, s.title, 24);
               return `
                 <div class="shortcut-tile" data-url="${esc(s.url)}">
                   <button class="shortcut-edit" data-edit="${esc(s.id)}" title="Renommer / Modifier">${ic('edit', 'ic ic-sm')}</button>
                   <button class="shortcut-del" data-del="${esc(s.id)}" title="Supprimer">${ic('close', 'ic ic-sm')}</button>
                   <div class="shortcut-icon">
-                    ${fav ? `<img src="${esc(fav)}" onerror="this.style.display='none'" />` : ic('globe')}
+                    ${favImg || ic('globe')}
                   </div>
                   <span class="shortcut-label">${esc(s.title)}</span>
                 </div>
@@ -3239,12 +3349,12 @@
       }
       listEl.innerHTML = items.map(c => {
         const rev = revealedCredIds.has(c.id);
-        const fav = faviconUrl(c.url || ('https://' + c.domain));
+        const favImg = faviconImgHtml(c.url || ('https://' + c.domain), c.domain, 18, 'width:18px;height:18px;');
         return `
           <div class="list-row">
             <div style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;">
               <div class="ext-icon" style="width:34px;height:34px;">
-                ${fav ? `<img src="${esc(fav)}" style="width:18px;height:18px;" onerror="this.style.display='none'" />` : ic('key', 'ic ic-sm')}
+                ${favImg || ic('key', 'ic ic-sm')}
               </div>
               <div class="list-main">
                 <div class="list-title">${esc(c.domain)} <span class="pill-tag" style="margin-left:6px;">${c.use_count || 1}x</span></div>
@@ -3547,7 +3657,7 @@
   function renderSettingsPage(vp) {
     const cfg = state.config;
     const browsers = state.detected_browsers || [];
-    const curVer = (state.update && state.update.current_version) || '2.2.1';
+    const curVer = (state.update && state.update.current_version) || '2.2.2';
     vp.innerHTML = `
       <div class="page-shell">
         <div class="page-header">
@@ -4853,7 +4963,9 @@
   function flushStateRender() {
     stateRafId = 0;
     if (!pendingState) return;
+    const mergedFavCache = Object.assign({}, state.favicon_cache || {}, pendingState.favicon_cache || {});
     state = pendingState;
+    state.favicon_cache = mergedFavCache;
     pendingState = null;
     renderTheme();
     applyStaticI18n();

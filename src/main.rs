@@ -4,6 +4,7 @@ mod adblock;
 mod config;
 mod ext_bridge;
 mod extensions;
+mod favicons;
 mod google_search;
 mod importer;
 mod inject;
@@ -569,6 +570,7 @@ enum BrowserEvent {
     },
     UpdateDownloadFinished(Result<(PathBuf, bool), String>),
     PeriodicUpdateCheck,
+    FaviconCached(String, String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -686,6 +688,7 @@ struct BrowserState {
     window_hub: Option<window_hub::WindowHub>,
     update_state: updater::UpdateState,
     last_update_check: Option<Instant>,
+    favicon_cache: HashMap<String, String>,
     tab_drag_active: bool,
     was_minimized: bool,
     web_context: WebContext,
@@ -695,20 +698,23 @@ struct BrowserState {
 impl BrowserState {
     fn new(profile_id: String, proxy: EventLoopProxy<BrowserEvent>) -> Self {
         // Load independent local stores in parallel across CPU cores (~3x faster Rust init!)
-        let (config, storage, vault, adblocker, mut extensions) = std::thread::scope(|s| {
-            let t_storage = s.spawn(BrowserStorage::load);
-            let t_vault = s.spawn(PasswordVault::load);
-            let t_adblock = s.spawn(|| Arc::new(AdBlocker::new()));
-            let t_exts = s.spawn(ExtensionManager::load);
-            let cfg = BrowserConfig::load();
-            (
-                cfg,
-                t_storage.join().unwrap_or_else(|_| BrowserStorage::load()),
-                t_vault.join().unwrap_or_else(|_| PasswordVault::load()),
-                t_adblock.join().unwrap_or_else(|_| Arc::new(AdBlocker::new())),
-                t_exts.join().unwrap_or_else(|_| ExtensionManager::load()),
-            )
-        });
+        let (config, storage, vault, adblocker, mut extensions, favicon_cache) =
+            std::thread::scope(|s| {
+                let t_storage = s.spawn(BrowserStorage::load);
+                let t_vault = s.spawn(PasswordVault::load);
+                let t_adblock = s.spawn(|| Arc::new(AdBlocker::new()));
+                let t_exts = s.spawn(ExtensionManager::load);
+                let t_favs = s.spawn(favicons::load_cached_map);
+                let cfg = BrowserConfig::load();
+                (
+                    cfg,
+                    t_storage.join().unwrap_or_else(|_| BrowserStorage::load()),
+                    t_vault.join().unwrap_or_else(|_| PasswordVault::load()),
+                    t_adblock.join().unwrap_or_else(|_| Arc::new(AdBlocker::new())),
+                    t_exts.join().unwrap_or_else(|_| ExtensionManager::load()),
+                    t_favs.join().unwrap_or_default(),
+                )
+            });
         let profiles = ProfileStore::load(&config);
         let active_profile_id = if profiles.get(&profile_id).is_some() {
             profile_id
@@ -802,6 +808,7 @@ impl BrowserState {
             window_hub: None,
             update_state: updater::UpdateState::default(),
             last_update_check: None,
+            favicon_cache,
             tab_drag_active: false,
             web_context,
             incognito_context: None,
@@ -2405,6 +2412,7 @@ impl BrowserState {
             "active_profile_id": self.active_profile_id,
             "active_profile": self.profiles.get(&self.active_profile_id),
             "update": self.update_state,
+            "favicon_cache": self.favicon_cache,
         });
         serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string())
     }
@@ -2457,9 +2465,21 @@ impl BrowserState {
             "active_profile_id": self.active_profile_id,
             "active_profile": self.profiles.get(&self.active_profile_id),
             "update": self.update_state,
+            "favicon_cache": self.favicon_cache,
         });
 
         serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string())
+    }
+
+    fn prefetch_favicons<I, S>(&self, urls: I, proxy: &EventLoopProxy<BrowserEvent>)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let p = proxy.clone();
+        favicons::enqueue_favicons(urls, &self.favicon_cache, move |host, rel| {
+            let _ = p.send_event(BrowserEvent::FaviconCached(host, rel));
+        });
     }
 
     fn push_state(&self, chrome_webview: &WebView) {
@@ -2887,6 +2907,26 @@ fn main() {
         });
     }
     let _ = proxy.send_event(BrowserEvent::InitStartupTabs);
+    // Warm local SSD favicon cache in background (3 capped workers, bookmarks-bar first!)
+    {
+        let mut init_urls: Vec<String> = state
+            .storage
+            .bookmarks
+            .iter()
+            .filter(|b| b.on_bar)
+            .map(|b| b.url.clone())
+            .collect();
+        for s in &state.storage.shortcuts {
+            init_urls.push(s.url.clone());
+        }
+        for b in state.storage.bookmarks.iter().filter(|b| !b.on_bar) {
+            init_urls.push(b.url.clone());
+        }
+        for t in &state.tabs {
+            init_urls.push(t.url.clone());
+        }
+        state.prefetch_favicons(init_urls, &proxy);
+    }
     let p_failsafe = proxy.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(4500));
@@ -3949,6 +3989,19 @@ fn main() {
                 BrowserEvent::PeriodicUpdateCheck => {
                     if !state.in_standby && state.config.auto_check_updates {
                         state.spawn_update_check(&proxy, false);
+                    }
+                }
+
+                BrowserEvent::FaviconCached(host, rel) => {
+                    state.favicon_cache.insert(host.clone(), rel.clone());
+                    if let (Ok(h_json), Ok(r_json)) =
+                        (serde_json::to_string(&host), serde_json::to_string(&rel))
+                    {
+                        let js = format!(
+                            "window.__ferrumFaviconCached && window.__ferrumFaviconCached({}, {});",
+                            h_json, r_json
+                        );
+                        let _ = chrome_webview.evaluate_script(&js);
                     }
                 }
 
@@ -6317,6 +6370,15 @@ fn handle_chrome_ipc(
                 state.config.save();
                 state.push_state(chrome_webview);
                 state.push_toast(chrome_webview, "Dossier de téléchargement mis à jour");
+            }
+        }
+        "cache_favicon" => {
+            if let Some(raw) = msg
+                .get("host")
+                .or_else(|| msg.get("url"))
+                .and_then(|v| v.as_str())
+            {
+                state.prefetch_favicons([raw], proxy);
             }
         }
         _ => {}
